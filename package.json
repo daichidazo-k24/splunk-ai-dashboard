@@ -1,0 +1,56 @@
+{
+  "name": "splunk-ai-dashboard",
+  "private": true,
+  "version": "0.0.0",
+  "engines": {
+    "node": ">=22.5.0"
+  },
+  "type": "module",
+  "scripts": {
+    "dev": "concurrently -n CODEX,API,WEB -c yellow,magenta,cyan \"npm:codex:app-server\" \"npm:dev:server\" \"npm:dev:client\"",
+    "dev:dashboard": "concurrently -k -n API,WEB -c magenta,cyan \"npm:dev:server\" \"npm:dev:client\"",
+    "dev:client": "vite --host 127.0.0.1",
+    "dev:server": "npm run build:server && node server-dist/server/index.js",
+    "build": "npm run build:server && npm run build:client",
+    "build:client": "tsc -b && vite build",
+    "build:server": "tsc -p tsconfig.server.json",
+    "lint": "eslint .",
+    "test": "npm run build:server && node --test server-dist/server/analysisApi.test.js server-dist/server/splunkReadOnlyPolicy.test.js server-dist/server/codexAppServerCollector.test.js server-dist/server/phaseWorkflow.test.js server-dist/server/phase2AutoRunner.test.js server-dist/server/phase2RetrySearch.test.js server-dist/server/analysisRoute.test.js server-dist/server/evidencePresentation.test.js",
+    "dashboard": "node scripts/dashboard-cli.mjs",
+    "codex:app-server": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/start-codex-app-server.ps1",
+    "codex:connect": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/codex-splunk-readonly.ps1",
+    "codex:readonly": "npm run codex:connect",
+    "recover:phase1-task": "npm run build:server && node scripts/recover-phase1-task.mjs",
+    "preview": "vite preview --host 127.0.0.1",
+    "start:server": "node server-dist/server/index.js"
+  },
+  "dependencies": {
+    "@tailwindcss/vite": "^4.3.3",
+    "cors": "^2.8.6",
+    "express": "^5.3.0",
+    "lucide-react": "^1.66.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "recharts": "^3.10.1",
+    "tailwindcss": "^4.3.3",
+    "ws": "^8.22.1"
+  },
+  "devDependencies": {
+    "@eslint/js": "^10.0.1",
+    "@types/cors": "^2.8.19",
+    "@types/express": "^5.0.6",
+    "@types/node": "^24.19.2",
+    "@types/react": "^19.3.0",
+    "@types/react-dom": "^19.3.0",
+    "@types/ws": "^8.18.2",
+    "@vitejs/plugin-react": "^6.1.2",
+    "concurrently": "^10.0.6",
+    "eslint": "^10.13.0",
+    "eslint-plugin-react-hooks": "^7.1.1",
+    "eslint-plugin-react-refresh": "^0.5.7",
+    "globals": "^17.13.0",
+    "typescript": "~5.9.3",
+    "typescript-eslint": "^8.72.0",
+    "vite": "^8.3.5"
+  }
+}

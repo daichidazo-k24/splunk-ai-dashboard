@@ -1,0 +1,16 @@
+node_modules/
+dist/
+server-dist/
+*.local
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+*.token
+auth.json
+.codex/
+secrets/
+npm-debug.log*
+data/*.sqlite
+data/*.sqlite-*

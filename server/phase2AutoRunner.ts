@@ -1,0 +1,343 @@
+import { randomUUID } from 'node:crypto'
+import { WebSocket, type RawData } from 'ws'
+import type { AnalysisPhase, AnalysisTaskRecord } from './analysisTypes.js'
+import type { AnalysisDatabase } from './database.js'
+import type { RealtimeHub } from './realtimeHub.js'
+import { sanitizeForStorage } from './sanitize.js'
+
+type JsonObject = Record<string, unknown>
+
+export interface Phase2AutoRunnerStatus {
+  enabled: boolean
+  state: 'disabled' | 'idle' | 'connecting' | 'running' | 'retry_wait' | 'error'
+  currentTaskId?: string
+  currentPhase?: AnalysisPhase
+  attempt?: number
+  lastError?: string
+  nextRetryAt?: string
+}
+
+export interface Phase2AutoRunnerControl {
+  getStatus(): Phase2AutoRunnerStatus
+  setEnabled(enabled: boolean): Phase2AutoRunnerStatus
+  wake(): void
+  cancelTask(taskId: string): Promise<AnalysisTaskRecord>
+}
+
+interface RunnerOptions {
+  database: AnalysisDatabase
+  hub: RealtimeHub
+  collectorUrl: string
+  projectRoot: string
+  enabledByDefault?: boolean
+  pollMs?: number
+  leaseMs?: number
+  requestTimeoutMs?: number
+  turnTimeoutMs?: number
+  retryDelaysMs?: number[]
+}
+
+interface PendingRequest {
+  resolve: (value: JsonObject) => void
+  reject: (error: Error) => void
+  timer: NodeJS.Timeout
+}
+
+interface NotificationWaiter {
+  predicate: (message: JsonObject) => boolean
+  resolve: (value: JsonObject) => void
+  reject: (error: Error) => void
+  timer: NodeJS.Timeout
+}
+
+function objectValue(value: unknown): JsonObject | undefined {
+  return value !== null && typeof value === 'object' && !Array.isArray(value) ? value as JsonObject : undefined
+}
+
+function stringValue(value: unknown): string | undefined {
+  return typeof value === 'string' && value.trim() ? value.trim() : undefined
+}
+
+function localWebSocketUrl(raw: string): string {
+  const url = new URL(raw)
+  if (url.protocol !== 'ws:' || !['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname)) throw new Error('Phase auto runner must connect to ws:// on localhost.')
+  return url.toString()
+}
+
+class AppServerRpcClient {
+  private socket?: WebSocket
+  private nextId = 1
+  private readonly pending = new Map<number, PendingRequest>()
+  private readonly waiters = new Set<NotificationWaiter>()
+  private readonly recent: JsonObject[] = []
+  private closedError?: Error
+
+  constructor(private readonly url: string, private readonly requestTimeoutMs: number) {}
+
+  async connect(): Promise<void> {
+    if (this.socket) throw new Error('Codex App Server client is already connected.')
+    const socket = new WebSocket(this.url)
+    this.socket = socket
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => { socket.terminate(); reject(new Error('Codex App Server connection timed out.')) }, this.requestTimeoutMs)
+      socket.once('open', () => { clearTimeout(timer); resolve() })
+      socket.once('error', (error) => { clearTimeout(timer); reject(error) })
+    })
+    socket.on('message', (data) => this.handleMessage(data))
+    socket.on('close', () => this.failAll(new Error('Codex App Server connection closed.')))
+    socket.on('error', (error) => this.failAll(error))
+  }
+
+  async initialize(): Promise<void> {
+    await this.request('initialize', { clientInfo: { name: 'splunk_ai_dashboard', title: 'Splunk AI Dashboard', version: '1.0.0' } })
+    this.notify('initialized', {})
+  }
+
+  request(method: string, params: JsonObject, timeoutMs = this.requestTimeoutMs): Promise<JsonObject> {
+    if (!this.socket || this.socket.readyState !== WebSocket.OPEN) return Promise.reject(this.closedError ?? new Error('Codex App Server is not connected.'))
+    const id = this.nextId++
+    return new Promise<JsonObject>((resolve, reject) => {
+      const timer = setTimeout(() => { this.pending.delete(id); reject(new Error(`${method} timed out.`)) }, timeoutMs)
+      this.pending.set(id, { resolve, reject, timer })
+      this.socket!.send(JSON.stringify({ method, id, params }))
+    })
+  }
+
+  notify(method: string, params: JsonObject) {
+    if (!this.socket || this.socket.readyState !== WebSocket.OPEN) throw this.closedError ?? new Error('Codex App Server is not connected.')
+    this.socket.send(JSON.stringify({ method, params }))
+  }
+
+  waitFor(predicate: (message: JsonObject) => boolean, timeoutMs: number): Promise<JsonObject> {
+    const existing = this.recent.find(predicate)
+    if (existing) return Promise.resolve(existing)
+    if (this.closedError) return Promise.reject(this.closedError)
+    return new Promise((resolve, reject) => {
+      const waiter: NotificationWaiter = { predicate, resolve, reject, timer: setTimeout(() => { this.waiters.delete(waiter); reject(new Error('Codex turn completion timed out.')) }, timeoutMs) }
+      this.waiters.add(waiter)
+    })
+  }
+
+  close() {
+    if (this.socket?.readyState === WebSocket.OPEN || this.socket?.readyState === WebSocket.CONNECTING) this.socket.close()
+    this.failAll(new Error('Codex App Server client closed.'))
+  }
+
+  private handleMessage(data: RawData) {
+    let message: JsonObject
+    try { message = JSON.parse(data.toString()) as JsonObject } catch { return }
+    const id = typeof message.id === 'number' ? message.id : undefined
+    if (id !== undefined && !message.method) {
+      const pending = this.pending.get(id)
+      if (!pending) return
+      this.pending.delete(id); clearTimeout(pending.timer)
+      const rpcError = objectValue(message.error)
+      if (rpcError) pending.reject(new Error(stringValue(rpcError.message) ?? 'Codex App Server request failed.'))
+      else pending.resolve(objectValue(message.result) ?? {})
+      return
+    }
+    if (id !== undefined && typeof message.method === 'string') {
+      this.failAll(new Error(`Unattended execution received unsupported server request: ${message.method}`))
+      return
+    }
+    if (typeof message.method !== 'string') return
+    this.recent.push(message)
+    if (this.recent.length > 100) this.recent.shift()
+    for (const waiter of [...this.waiters]) {
+      if (!waiter.predicate(message)) continue
+      this.waiters.delete(waiter); clearTimeout(waiter.timer); waiter.resolve(message)
+    }
+  }
+
+  private failAll(error: Error) {
+    if (!this.closedError) this.closedError = error
+    for (const [id, pending] of this.pending) { this.pending.delete(id); clearTimeout(pending.timer); pending.reject(error) }
+    for (const waiter of this.waiters) { clearTimeout(waiter.timer); waiter.reject(error) }
+    this.waiters.clear()
+  }
+}
+
+export class Phase2AutoRunner implements Phase2AutoRunnerControl {
+  private readonly owner = `phase-auto-${randomUUID()}`
+  private readonly collectorUrl: string
+  private readonly pollMs: number
+  private readonly leaseMs: number
+  private readonly requestTimeoutMs: number
+  private readonly turnTimeoutMs: number
+  private readonly retryDelaysMs: number[]
+  private readonly secrets: string[]
+  private timer?: NodeJS.Timeout
+  private inFlight?: Promise<void>
+  private stopped = true
+  private pumping = false
+  private active?: { taskId: string; threadId: string; turnId: string; client: AppServerRpcClient }
+  private status: Phase2AutoRunnerStatus
+
+  constructor(private readonly options: RunnerOptions) {
+    this.collectorUrl = localWebSocketUrl(options.collectorUrl)
+    this.pollMs = options.pollMs ?? 1_000
+    this.leaseMs = options.leaseMs ?? 120_000
+    this.requestTimeoutMs = options.requestTimeoutMs ?? 10_000
+    this.turnTimeoutMs = options.turnTimeoutMs ?? 30 * 60_000
+    this.retryDelaysMs = options.retryDelaysMs ?? [1_000, 5_000, 15_000]
+    this.secrets = [process.env.SPLUNK_MCP_TOKEN, process.env.DASHBOARD_WRITE_TOKEN].filter((value): value is string => Boolean(value))
+    const enabled = options.database.getAutoPhase2Enabled(options.enabledByDefault ?? true)
+    this.status = { enabled, state: enabled ? 'idle' : 'disabled' }
+  }
+
+  getStatus(): Phase2AutoRunnerStatus { return { ...this.status } }
+
+  start() {
+    if (!this.stopped) return
+    this.stopped = false
+    this.publishStatus(this.status.enabled ? { enabled: true, state: 'idle' } : { enabled: false, state: 'disabled' })
+    this.wake()
+  }
+
+  setEnabled(enabled: boolean): Phase2AutoRunnerStatus {
+    this.options.database.setAutoPhase2Enabled(enabled)
+    const activeTask = this.active ? this.options.database.getTask(this.active.taskId) : undefined
+    this.publishStatus(enabled
+      ? { enabled: true, state: this.active ? 'running' : 'idle', currentTaskId: this.active?.taskId, currentPhase: activeTask?.phase }
+      : { enabled: false, state: this.active ? 'running' : 'disabled', currentTaskId: this.active?.taskId, currentPhase: activeTask?.phase })
+    this.wake()
+    return this.getStatus()
+  }
+
+  wake() {
+    if (this.stopped || this.pumping || this.active) return
+    if (this.timer) clearTimeout(this.timer)
+    this.timer = setTimeout(() => { this.timer = undefined; this.runPump() }, 0)
+  }
+
+  async close(): Promise<void> {
+    this.stopped = true
+    if (this.timer) clearTimeout(this.timer)
+    const active = this.active
+    if (active) {
+      try { await active.client.request('turn/interrupt', { threadId: active.threadId, turnId: active.turnId }, 5_000) } catch { /* Shutdown continues even if App Server is already unavailable. */ }
+      active.client.close()
+    }
+    try { await this.inFlight } catch { /* The runner status and task event already contain the failure. */ }
+  }
+
+  async cancelTask(taskId: string): Promise<AnalysisTaskRecord> {
+    const task = this.options.database.getTask(taskId)
+    if (!task || task.phase !== 2) throw new Error('Phase 2タスクが見つかりません。')
+    if (task.status === 'queued') {
+      const cancelled = this.options.database.cancelQueuedPhase2Task(taskId)
+      if (!cancelled) throw new Error('queuedタスクのキャンセルに失敗しました。')
+      this.options.database.addEvent(taskId, { type: 'auto_runner', title: 'Phase 2自動実行をキャンセル', detail: 'queued状態のためCodex turn開始前にキャンセルしました。', status: 'completed', method: 'auto-runner/cancel' })
+      this.options.hub.publish({ type: 'task_changed', taskId }); this.wake()
+      return this.options.database.getTask(taskId)!
+    }
+    if (!['running', 'cancelling'].includes(task.status) || !task.threadId || !task.turnId) throw new Error('このタスクはキャンセル可能な状態ではありません。')
+    if (task.status !== 'cancelling') this.options.database.updateTask(taskId, { status: 'cancelling' })
+    if (this.active?.taskId === taskId) await this.active.client.request('turn/interrupt', { threadId: task.threadId, turnId: task.turnId })
+    else await this.interruptDetached(task.threadId, task.turnId)
+    this.options.hub.publish({ type: 'task_changed', taskId })
+    return this.options.database.getTask(taskId)!
+  }
+
+  private async pump() {
+    if (this.stopped || this.pumping || this.active) return
+    this.pumping = true
+    try {
+      const task = this.options.database.claimNextQueuedAutomaticPhaseTask(this.owner, this.leaseMs, this.retryDelaysMs.length + 1, this.status.enabled)
+      if (!task) {
+        if (this.status.state !== 'retry_wait' && this.status.state !== 'error') this.publishStatus({ enabled: this.status.enabled, state: this.status.enabled ? 'idle' : 'disabled' })
+        this.schedule(this.pollMs)
+        return
+      }
+      await this.execute(task)
+    } finally {
+      this.pumping = false
+      if (!this.stopped && !this.active) this.schedule(this.pollMs)
+    }
+  }
+
+  private async execute(task: AnalysisTaskRecord) {
+    const attempt = task.dispatchAttempts
+    const phaseLabel = `Phase ${task.phase}`
+    this.publishStatus({ enabled: this.status.enabled, state: 'connecting', currentTaskId: task.id, currentPhase: task.phase, attempt })
+    const client = new AppServerRpcClient(this.collectorUrl, this.requestTimeoutMs)
+    try {
+      await client.connect()
+      await client.initialize()
+      const threadResult = await client.request('thread/start', { cwd: this.options.projectRoot, approvalPolicy: 'never', sandbox: 'read-only', ephemeral: false })
+      const threadId = stringValue(objectValue(threadResult.thread)?.id)
+      if (!threadId) throw new Error('thread/start response did not include a thread id.')
+      const turnResult = await client.request('turn/start', { threadId, input: [{ type: 'text', text: task.codexPrompt }], cwd: this.options.projectRoot, approvalPolicy: 'never', turnTrigger: `splunk_ai_dashboard_auto_phase${task.phase}` })
+      const turnId = stringValue(objectValue(turnResult.turn)?.id)
+      if (!turnId) throw new Error('turn/start response did not include a turn id.')
+      const attached = this.options.database.getTask(task.id)
+      if (attached?.status !== 'running' || attached.threadId !== threadId || attached.turnId !== turnId) {
+        try { await client.request('turn/interrupt', { threadId, turnId }, 5_000) } catch { /* Best effort for a duplicate/racing turn. */ }
+        throw new Error(`Codex turn could not be atomically attached to the queued ${phaseLabel} task.`)
+      }
+      this.active = { taskId: task.id, threadId, turnId, client }
+      this.publishStatus({ enabled: this.status.enabled, state: 'running', currentTaskId: task.id, currentPhase: task.phase, attempt })
+      await client.waitFor((message) => {
+        if (message.method !== 'turn/completed') return false
+        const params = objectValue(message.params)
+        const turn = objectValue(params?.turn)
+        return params?.threadId === threadId && turn?.id === turnId
+      }, this.turnTimeoutMs)
+      const completed = this.options.database.getTask(task.id)
+      if (completed?.status === 'running' || completed?.status === 'cancelling') throw new Error('turn/completed was received but the task terminal state was not persisted.')
+      this.publishStatus({ enabled: this.status.enabled, state: this.status.enabled ? 'idle' : 'disabled' })
+    } catch (error) {
+      const message = this.safeError(error, `Codex App Server ${phaseLabel} auto-run failed.`)
+      const current = this.options.database.getTask(task.id)
+      if (current?.status === 'running' || current?.status === 'cancelling') {
+        this.options.database.failRunningAutoPhaseTask(task.id, message)
+        this.options.database.addEvent(task.id, { type: 'error', title: `${phaseLabel}自動実行中に接続が切断`, detail: message, status: 'failed', method: 'auto-runner/turn' })
+        this.options.hub.publish({ type: 'task_changed', taskId: task.id })
+        this.publishStatus({ enabled: this.status.enabled, state: 'error', currentTaskId: task.id, currentPhase: task.phase, attempt, lastError: message })
+      } else if (current?.status === 'queued') {
+        const delay = this.retryDelaysMs[attempt - 1]
+        const nextRetryAt = delay === undefined ? undefined : new Date(Date.now() + delay).toISOString()
+        this.options.database.recordAutoDispatchFailure(task.id, this.owner, message, nextRetryAt)
+        this.options.database.addEvent(task.id, { type: 'error', title: `${phaseLabel}自動実行の接続に失敗`, detail: `${message}${nextRetryAt ? `\n次回試行: ${nextRetryAt}` : '\n自動再試行上限に達しました。手動接続で実行できます。'}`, status: 'failed', method: 'auto-runner/dispatch' })
+        this.options.hub.publish({ type: 'task_changed', taskId: task.id })
+        this.publishStatus({ enabled: this.status.enabled, state: nextRetryAt ? 'retry_wait' : 'error', currentTaskId: task.id, currentPhase: task.phase, attempt, lastError: message, nextRetryAt })
+      }
+    } finally {
+      if (this.active?.taskId === task.id) this.active = undefined
+      client.close()
+    }
+  }
+
+  private async interruptDetached(threadId: string, turnId: string) {
+    const client = new AppServerRpcClient(this.collectorUrl, this.requestTimeoutMs)
+    try {
+      await client.connect(); await client.initialize()
+      await client.request('thread/resume', { threadId, excludeTurns: true })
+      await client.request('turn/interrupt', { threadId, turnId })
+    } finally { client.close() }
+  }
+
+  private schedule(delay: number) {
+    if (this.stopped || this.timer) return
+    this.timer = setTimeout(() => { this.timer = undefined; this.runPump() }, delay)
+  }
+
+  private runPump() {
+    const running = this.pump()
+    this.inFlight = running
+    void running.catch((error) => {
+      const message = this.safeError(error, 'Phase auto runner failed.')
+      this.publishStatus({ enabled: this.status.enabled, state: 'error', lastError: message })
+    }).finally(() => { if (this.inFlight === running) this.inFlight = undefined })
+  }
+
+  private publishStatus(status: Phase2AutoRunnerStatus) {
+    this.status = status
+    this.options.hub.publish({ type: 'auto_runner_status' })
+  }
+
+  private safeError(error: unknown, fallback: string): string {
+    const raw = error instanceof Error ? error.message : fallback
+    return sanitizeForStorage(raw, this.secrets).slice(0, 4_000)
+  }
+}
