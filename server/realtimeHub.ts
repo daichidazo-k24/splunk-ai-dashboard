@@ -24,4 +24,9 @@ export class RealtimeHub {
   heartbeat() {
     for (const client of this.clients) client.write(`: keepalive ${Date.now()}\n\n`)
   }
+
+  close() {
+    for (const client of this.clients) client.end()
+    this.clients.clear()
+  }
 }

@@ -4,8 +4,9 @@ import { createHash, randomUUID } from 'node:crypto'
 import { DatabaseSync } from 'node:sqlite'
 import type { AnalysisEventRecord, AnalysisPhase, AnalysisResultRecord, AnalysisRoundRecord, AnalysisTaskRecord, CompletionValidation, CreateCodexTaskInput, CreateEventInput, CreatePhaseChildInput, CreateResultInput, CreateTaskInput, InvestigationCycleRecord, InvestigationCycleStatus, InvestigationDecisionAction, InvestigationDecisionRecord, PhaseItemRecord, PhaseOutput, SplunkSearchExecutionRecord, SummaryReferences, SummarySnapshotRecord, UpdateTaskInput } from './analysisTypes.js'
 import { PHASE2_RETRY_RESULT_CONTRACT } from './phaseWorkflow.js'
+import type { ProjectDefinition } from '../shared/projects.js'
 
-interface DatabaseOptions { maxBytes?: number }
+interface DatabaseOptions { maxBytes?: number; project?: boolean }
 
 interface TaskRow {
   id: string; title: string; description: string | null; index_name: string; period: string; source: AnalysisTaskRecord['source']; status: AnalysisTaskRecord['status']; error: string | null; created_at: string; updated_at: string; started_at: string | null; completed_at: string | null; session_id: string | null; thread_id: string | null; turn_id: string | null; final_answer: string | null; phase: number; task_kind: AnalysisTaskRecord['taskKind']; parent_task_id: string | null; root_task_id: string | null; cycle_id: string | null; round_number: number | null; snapshot_id: string | null; summary_references_json: string | null; inherited_selection_json: string | null; phase_summary: string | null; phase_facts_json: string | null; phase_inferences_json: string | null; phase_unverified_json: string | null; codex_prompt: string | null; dispatch_owner: string | null; dispatch_lease_until: string | null; dispatch_attempts: number; dispatch_next_attempt_at: string | null; dispatch_error: string | null; dispatch_mode: string | null; retry_of_task_id: string | null; retry_root_task_id: string | null; retry_attempt: number; retry_target_task_id: string | null; retry_count: number; event_count: number; result_count: number; phase_item_count: number; last_mcp_tool: string | null; last_spl: string | null
@@ -14,7 +15,7 @@ interface TaskRow {
 interface EventRow { id: number; task_id: string; type: string; title: string; detail: string; mcp_server: string | null; mcp_tool: string | null; status: string | null; metadata_json: string | null; external_event_id: string | null; turn_id: string | null; item_id: string | null; method: string | null; created_at: string }
 interface ResultRow { id: number; task_id: string; mcp_tool: string; spl: string; earliest_time: string | null; latest_time: string | null; result_json: string; evidence: string; summary: string | null; source_item_id: string | null; created_at: string }
 interface PhaseItemRow { id: string; task_id: string; title: string; overview: string; event_count: number | null; evidence_json: string; evidence_refs_json: string | null; recommendation: PhaseItemRecord['recommendation']; recommendation_reason: string; selector_json: string | null; facts_json: string; inferences_json: string; unverified_json: string; details_json: string; candidate_json: string | null; result_ids_json: string | null; selected_at: string | null; created_at: string; cycle_status: InvestigationCycleStatus | null }
-interface CycleRow { id: string; root_task_id: string; candidate_id: string; status: InvestigationCycleStatus; current_round: number; selected_at: string; updated_at: string; ended_at: string | null; decision_at: string | null; summary_task_id: string | null }
+interface CycleRow { id: string; root_task_id: string; candidate_id: string; status: InvestigationCycleStatus; current_round: number; selected_at: string; updated_at: string; ended_at: string | null; decision_at: string | null; summary_task_id: string | null; parent_cycle_id?: string; fork_task_id?: string; fork_through_round?: number }
 interface RoundRow { id: string; cycle_id: string; round_number: number; task_id: string; purpose: string; direction: string | null; selected_suggestion_ids_json: string | null; new_findings_json: string | null; findings_json: string; hypotheses_json: string; contradictions_json: string; resolved_questions_json: string | null; unresolved_json: string; recommended_next_json: string; suggestions_json: string | null; created_at: string }
 interface DecisionRow { id: number; cycle_id: string; action: InvestigationDecisionAction; task_id: string | null; created_at: string }
 interface SnapshotRow { id: string; root_task_id: string; cycle_ids_json: string; payload_json: string; fingerprint: string; created_at: string }
@@ -26,7 +27,7 @@ function taskFromRow(row: TaskRow): AnalysisTaskRecord { return { id: row.id, ti
 function eventFromRow(row: EventRow): AnalysisEventRecord { return { id: row.id, taskId: row.task_id, type: row.type, title: row.title, detail: row.detail, mcpServer: optional(row.mcp_server), mcpTool: optional(row.mcp_tool), status: optional(row.status), metadata: row.metadata_json ? JSON.parse(row.metadata_json) : undefined, externalEventId: optional(row.external_event_id), turnId: optional(row.turn_id), itemId: optional(row.item_id), method: optional(row.method), createdAt: row.created_at } }
 function resultFromRow(row: ResultRow): AnalysisResultRecord { return { id: row.id, taskId: row.task_id, mcpTool: row.mcp_tool, spl: row.spl, earliestTime: optional(row.earliest_time), latestTime: optional(row.latest_time), result: JSON.parse(row.result_json), evidence: row.evidence, summary: optional(row.summary), sourceItemId: optional(row.source_item_id), createdAt: row.created_at } }
 function phaseItemFromRow(row: PhaseItemRow): PhaseItemRecord { return { id: row.id, taskId: row.task_id, title: row.title, overview: row.overview, eventCount: row.event_count ?? undefined, evidence: jsonValue<string[]>(row.evidence_json, []), evidenceRefs: jsonValue(row.evidence_refs_json, []), recommendation: row.recommendation, recommendationReason: row.recommendation_reason, selector: jsonValue(row.selector_json, undefined), facts: jsonValue<string[]>(row.facts_json, []), inferences: jsonValue<string[]>(row.inferences_json, []), unverified: jsonValue<string[]>(row.unverified_json, []), details: jsonValue(row.details_json, {}), candidate: jsonValue(row.candidate_json, undefined), resultIds: jsonValue<number[]>(row.result_ids_json, []), selectedAt: optional(row.selected_at), investigationStatus: row.cycle_status ?? 'unselected', createdAt: row.created_at } }
-function cycleFromRow(row: CycleRow): InvestigationCycleRecord { return { id: row.id, rootTaskId: row.root_task_id, candidateId: row.candidate_id, status: row.status, currentRound: row.current_round, selectedAt: row.selected_at, updatedAt: row.updated_at, endedAt: optional(row.ended_at), decisionAt: optional(row.decision_at), summaryTaskId: optional(row.summary_task_id) } }
+function cycleFromRow(row: CycleRow): InvestigationCycleRecord { return { id: row.id, rootTaskId: row.root_task_id, candidateId: row.candidate_id, status: row.status, currentRound: row.current_round, selectedAt: row.selected_at, updatedAt: row.updated_at, endedAt: optional(row.ended_at), decisionAt: optional(row.decision_at), summaryTaskId: optional(row.summary_task_id), parentCycleId: row.parent_cycle_id ?? undefined, forkTaskId: row.fork_task_id ?? undefined, forkThroughRound: row.fork_through_round ?? undefined } }
 function roundFromRow(row: RoundRow): AnalysisRoundRecord { return { id: row.id, cycleId: row.cycle_id, roundNumber: row.round_number, taskId: row.task_id, purpose: row.purpose, direction: row.direction ?? row.purpose, selectedSuggestionIds: jsonValue(row.selected_suggestion_ids_json, []), newFindings: jsonValue(row.new_findings_json, jsonValue(row.findings_json, [])), findings: jsonValue(row.findings_json, []), hypotheses: jsonValue(row.hypotheses_json, []), contradictions: jsonValue(row.contradictions_json, []), resolvedQuestions: jsonValue(row.resolved_questions_json, []), unresolved: jsonValue(row.unresolved_json, []), recommendedNext: jsonValue(row.recommended_next_json, []), suggestions: jsonValue(row.suggestions_json, []), createdAt: row.created_at } }
 function decisionFromRow(row: DecisionRow): InvestigationDecisionRecord { return { id: row.id, cycleId: row.cycle_id, action: row.action, taskId: optional(row.task_id), createdAt: row.created_at } }
 function snapshotFromRow(row: SnapshotRow): SummarySnapshotRecord { return { id: row.id, rootTaskId: row.root_task_id, cycleIds: jsonValue(row.cycle_ids_json, []), payload: jsonValue(row.payload_json, {}), fingerprint: row.fingerprint, createdAt: row.created_at } }
@@ -198,6 +199,34 @@ export class AnalysisDatabase {
       CREATE INDEX IF NOT EXISTS idx_cycles_root ON investigation_cycles(root_task_id,status,updated_at);
       CREATE INDEX IF NOT EXISTS idx_rounds_cycle ON analysis_rounds(cycle_id,round_number);
       CREATE INDEX IF NOT EXISTS idx_decisions_cycle ON investigation_decisions(cycle_id,id);`)
+    if (options.project) this.enableProjectBranches()
+  }
+
+  private enableProjectBranches() {
+    this.db.exec('PRAGMA foreign_keys=OFF; BEGIN IMMEDIATE')
+    try {
+      const columns = this.db.prepare('PRAGMA table_info(investigation_cycles)').all()
+      if (!columns.some((column) => column.name === 'parent_cycle_id')) {
+        this.db.exec(`
+          CREATE TABLE investigation_cycles_new (
+            id TEXT PRIMARY KEY, root_task_id TEXT NOT NULL REFERENCES analysis_tasks(id),
+            candidate_id TEXT NOT NULL REFERENCES phase_items(id), status TEXT NOT NULL,
+            current_round INTEGER NOT NULL DEFAULT 0, selected_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+            ended_at TEXT, decision_at TEXT, summary_task_id TEXT REFERENCES analysis_tasks(id),
+            parent_cycle_id TEXT REFERENCES investigation_cycles(id), fork_task_id TEXT REFERENCES analysis_tasks(id),
+            fork_through_round INTEGER
+          );
+          INSERT INTO investigation_cycles_new (id,root_task_id,candidate_id,status,current_round,selected_at,updated_at,ended_at,decision_at,summary_task_id)
+            SELECT id,root_task_id,candidate_id,status,current_round,selected_at,updated_at,ended_at,decision_at,summary_task_id FROM investigation_cycles;
+          DROP TABLE investigation_cycles;
+          ALTER TABLE investigation_cycles_new RENAME TO investigation_cycles;
+          CREATE INDEX idx_cycles_root ON investigation_cycles(root_task_id,status,updated_at);
+          CREATE UNIQUE INDEX idx_original_candidate_cycle ON investigation_cycles(root_task_id,candidate_id) WHERE parent_cycle_id IS NULL;
+        `)
+      }
+      this.db.exec('COMMIT')
+    } catch (error) { this.db.exec('ROLLBACK'); throw error }
+    finally { this.db.exec('PRAGMA foreign_keys=ON') }
   }
 
   private ensureColumn(table: string, column: string, definition: string) {
@@ -207,6 +236,37 @@ export class AnalysisDatabase {
 
   close() { this.db.close() }
 
+  getProjectDefinition(): ProjectDefinition | undefined {
+    const row = this.db.prepare("SELECT value_json FROM dashboard_settings WHERE key='project_definition'").get() as { value_json: string } | undefined
+    return row ? jsonValue<ProjectDefinition | undefined>(row.value_json, undefined) : undefined
+  }
+
+  setProjectDefinition(definition: ProjectDefinition) {
+    this.db.prepare(`INSERT INTO dashboard_settings (key,value_json,updated_at) VALUES ('project_definition',?,?)
+      ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json,updated_at=excluded.updated_at`)
+      .run(JSON.stringify(definition), new Date().toISOString())
+  }
+
+  getProjectInitialTask(): AnalysisTaskRecord | undefined {
+    const row = this.db.prepare(`${TASK_SELECT} WHERE t.phase=1
+      ORDER BY EXISTS(SELECT 1 FROM investigation_cycles c WHERE c.root_task_id=t.id) DESC,
+        (t.status='completed') DESC, t.created_at DESC LIMIT 1`).get() as TaskRow | undefined
+    return row ? taskFromRow(row) : undefined
+  }
+
+  recordInterruptedProjectTasks() {
+    const now = new Date().toISOString()
+    this.db.exec('BEGIN IMMEDIATE')
+    try {
+      this.db.prepare(`UPDATE investigation_cycles SET status='closed',updated_at=? WHERE status='summarizing'
+        AND summary_task_id IN (SELECT id FROM analysis_tasks WHERE source='dashboard' AND status IN ('queued','running','cancelling'))`).run(now)
+      this.db.prepare(`UPDATE analysis_tasks SET status='failed',error=?,completed_at=?,updated_at=?,dispatch_owner=NULL,
+        dispatch_lease_until=NULL,dispatch_next_attempt_at=NULL WHERE source='dashboard' AND status IN ('queued','running','cancelling')`)
+        .run('アプリ終了時に分析が中断されました。詳細分析はHistoryから手動で再実行できます。', now, now)
+      this.db.exec('COMMIT')
+    } catch (error) { this.db.exec('ROLLBACK'); throw error }
+  }
+
   storageBytes(): number {
     return [this.filename, `${this.filename}-wal`, `${this.filename}-shm`].reduce((total, file) => total + (fs.existsSync(file) ? fs.statSync(file).size : 0), 0)
   }
@@ -215,13 +275,22 @@ export class AnalysisDatabase {
     if (this.storageBytes() + additionalBytes >= this.maxBytes) throw new Error('DATABASE_CAPACITY_EXCEEDED')
   }
 
-  createTask(input: CreateTaskInput, queuedInitial?: { id: string; prompt: string; prohibitedOperations?: string }): AnalysisTaskRecord {
+  createTask(input: CreateTaskInput, queuedInitial?: { id: string; prompt: string; prohibitedOperations?: string; projectDefinition?: ProjectDefinition }): AnalysisTaskRecord {
     const restrictions = queuedInitial?.prohibitedOperations ? JSON.stringify({ prohibitedOperations: queuedInitial.prohibitedOperations }) : null
     this.assertCapacity(Buffer.byteLength(JSON.stringify(input)) + Buffer.byteLength(queuedInitial?.prompt ?? '') + Buffer.byteLength(restrictions ?? ''))
     const now = new Date().toISOString()
     const id = queuedInitial?.id ?? randomUUID()
-    this.db.prepare('INSERT INTO analysis_tasks (id,title,description,index_name,period,source,status,created_at,updated_at,codex_prompt,inherited_selection_json) VALUES (?,?,?,?,?,?,?,?,?,?,?)')
+    const insert = () => this.db.prepare('INSERT INTO analysis_tasks (id,title,description,index_name,period,source,status,created_at,updated_at,codex_prompt,inherited_selection_json) VALUES (?,?,?,?,?,?,?,?,?,?,?)')
       .run(id, input.title, input.description ?? null, input.index, input.period, input.source, 'queued', now, now, queuedInitial?.prompt ?? null, restrictions)
+    if (queuedInitial?.projectDefinition) {
+      this.db.exec('BEGIN IMMEDIATE')
+      try {
+        if (this.getProjectInitialTask()) throw new Error('このプロジェクトには初期分析があります。')
+        insert()
+        this.setProjectDefinition(queuedInitial.projectDefinition)
+        this.db.exec('COMMIT')
+      } catch (error) { this.db.exec('ROLLBACK'); throw error }
+    } else insert()
     return this.getTask(id)!
   }
 
@@ -271,7 +340,7 @@ export class AnalysisDatabase {
     } catch (error) { this.db.exec('ROLLBACK'); throw error }
   }
 
-  createPhase3Retry(sourceTaskId: string, resultContract: string): { task: AnalysisTaskRecord; created: boolean } {
+  createPhase3Retry(sourceTaskId: string, resultContract: string, makePrompt?: (root: AnalysisTaskRecord, snapshot: SummarySnapshotRecord, id: string) => string): { task: AnalysisTaskRecord; created: boolean } {
     this.db.exec('BEGIN IMMEDIATE')
     try {
       const source = this.getTask(sourceTaskId)
@@ -284,20 +353,24 @@ export class AnalysisDatabase {
       const existingRow = this.db.prepare('SELECT id FROM analysis_tasks WHERE retry_of_task_id=?').get(source.id) as { id: string } | undefined
       if (existingRow) { this.db.exec('COMMIT'); return { task: this.getTask(existingRow.id)!, created: false } }
       const cycles = snapshot.cycleIds.map((cycleId) => this.getCycle(cycleId))
-      if (cycles.some((cycle) => !cycle || cycle.rootTaskId !== source.rootTaskId || cycle.summaryTaskId !== source.id || cycle.status !== 'closed')) throw new Error('SUMMARY_RETRY_SUPERSEDED')
+      const ownedCycles = cycles.filter((cycle) => cycle?.summaryTaskId === source.id)
+      if (!ownedCycles.length || ownedCycles.some((cycle) => cycle?.status !== 'closed') ||
+          cycles.some((cycle) => !cycle || cycle.rootTaskId !== source.rootTaskId || (cycle.summaryTaskId !== source.id && cycle.status !== 'summarized'))) throw new Error('SUMMARY_RETRY_SUPERSEDED')
       const id = randomUUID()
       const marker = `[dashboard-phase-task:${source.id}]`
       if (!source.codexPrompt.includes(marker)) throw new Error('SUMMARY_RETRY_PROMPT_INVALID')
       const attempt = source.retryAttempt + 1
       const now = new Date().toISOString()
       const replacedPrompt = source.codexPrompt.replace(marker, `[dashboard-phase-task:${id}]`)
-      const prompt = replacedPrompt.includes('Phase 3構造化結果の厳格な制約:') ? replacedPrompt : `${replacedPrompt}\n${resultContract}`
+      const root = this.getTask(source.rootTaskId)
+      const prompt = makePrompt && root ? makePrompt(root, snapshot, id)
+        : replacedPrompt.includes('Phase 3構造化結果の厳格な制約:') ? replacedPrompt : `${replacedPrompt}\n${resultContract}`
       this.assertCapacity(Buffer.byteLength(prompt) + Buffer.byteLength(JSON.stringify(source.inheritedSelection)))
       this.db.prepare(`INSERT INTO analysis_tasks
         (id,title,description,index_name,period,source,status,created_at,updated_at,phase,task_kind,parent_task_id,root_task_id,snapshot_id,inherited_selection_json,codex_prompt,retry_of_task_id,retry_root_task_id,retry_attempt)
         VALUES (?,?,?,?,?,'dashboard','queued',?,?,?,?,?,?,?,?,?,?,?,?)`)
         .run(id, `${source.title}（再実行 ${attempt}）`.slice(0, 200), source.description ?? '失敗したPhase 3総評の再試行です。', source.index, source.period, now, now, 3, 'final_summary', source.parentTaskId ?? source.rootTaskId, source.rootTaskId, source.snapshotId, JSON.stringify(source.inheritedSelection), prompt, source.id, source.retryRootTaskId ?? source.id, attempt)
-      for (const cycleId of snapshot.cycleIds) {
+      for (const cycleId of ownedCycles.map((cycle) => cycle!.id)) {
         const changed = this.db.prepare("UPDATE investigation_cycles SET status='summarizing',summary_task_id=?,updated_at=? WHERE id=? AND status='closed' AND summary_task_id=?").run(id, now, cycleId, source.id)
         if (changed.changes !== 1) throw new Error('SUMMARY_RETRY_SUPERSEDED')
         this.db.prepare(`INSERT INTO investigation_decisions (cycle_id,action,task_id,created_at) VALUES (?,'request_summary',?,?)`).run(cycleId, id, now)
@@ -586,14 +659,14 @@ export class AnalysisDatabase {
 
   listPhaseItems(taskId: string, options: { limit: number; offset: number }): { items: PhaseItemRecord[]; total: number } {
     const count = this.db.prepare('SELECT COUNT(*) total FROM phase_items WHERE task_id=?').get(taskId) as { total: number }
-    const rows = this.db.prepare(`SELECT p.*,c.status cycle_status FROM phase_items p LEFT JOIN investigation_cycles c ON c.candidate_id=p.id WHERE p.task_id=? ORDER BY p.created_at,p.id LIMIT ? OFFSET ?`).all(taskId, options.limit, options.offset) as unknown as PhaseItemRow[]
+    const rows = this.db.prepare(`SELECT p.*,(SELECT c.status FROM investigation_cycles c WHERE c.candidate_id=p.id ORDER BY c.updated_at DESC,c.id LIMIT 1) cycle_status FROM phase_items p WHERE p.task_id=? ORDER BY p.created_at,p.id LIMIT ? OFFSET ?`).all(taskId, options.limit, options.offset) as unknown as PhaseItemRow[]
     return { items: rows.map(phaseItemFromRow), total: count.total }
   }
 
   getPhaseItemsByIds(taskId: string, ids: readonly string[]): PhaseItemRecord[] {
     if (ids.length === 0) return []
     const placeholders = ids.map(() => '?').join(',')
-    const rows = this.db.prepare(`SELECT p.*,c.status cycle_status FROM phase_items p LEFT JOIN investigation_cycles c ON c.candidate_id=p.id WHERE p.task_id=? AND p.id IN (${placeholders})`).all(taskId, ...ids) as unknown as PhaseItemRow[]
+    const rows = this.db.prepare(`SELECT p.*,(SELECT c.status FROM investigation_cycles c WHERE c.candidate_id=p.id ORDER BY c.updated_at DESC,c.id LIMIT 1) cycle_status FROM phase_items p WHERE p.task_id=? AND p.id IN (${placeholders})`).all(taskId, ...ids) as unknown as PhaseItemRow[]
     const byId = new Map(rows.map((row) => [row.id, phaseItemFromRow(row)]))
     return ids.map((id) => byId.get(id)).filter((item): item is PhaseItemRecord => Boolean(item))
   }
@@ -652,7 +725,7 @@ export class AnalysisDatabase {
       referencedResultCount += candidateResultIds.length
       const payloadRounds = entry?.rounds
       if (!Array.isArray(payloadRounds)) return { valid: false, error: 'スナップショットのラウンド一覧が不正です。' }
-      const actualRounds = new Map(this.listRounds(cycleId).map((round) => [round.id, round]))
+      const actualRounds = new Map(this.listRoundHistory(cycleId).map((round) => [round.id, round]))
       for (const rawRound of payloadRounds) {
         const roundValue = objectValue(rawRound)
         const roundId = typeof roundValue?.id === 'string' ? roundValue.id : undefined
@@ -660,7 +733,7 @@ export class AnalysisDatabase {
         const roundTaskValue = objectValue(roundValue?.task)
         if (!actualRound || actualRound.taskId !== roundValue?.taskId || actualRound.roundNumber !== roundValue?.roundNumber || roundTaskValue?.id !== actualRound.taskId) return { valid: false, error: 'スナップショットのPhase 2ラウンド参照が一致しません。' }
         const roundTask = this.getTask(actualRound.taskId)
-        if (!roundTask || roundTask.phase !== 2 || roundTask.cycleId !== cycleId || roundTask.roundNumber !== actualRound.roundNumber) return { valid: false, error: 'Phase 2ラウンドの実行タスクを参照できません。' }
+        if (!roundTask || roundTask.phase !== 2 || roundTask.cycleId !== actualRound.cycleId || roundTask.roundNumber !== actualRound.roundNumber) return { valid: false, error: 'Phase 2ラウンドの実行タスクを参照できません。' }
         const payloadResults = roundTaskValue?.results
         if (!Array.isArray(payloadResults)) return { valid: false, error: 'Phase 2ラウンドのMCP結果参照が不正です。' }
         const storedResults = new Map(this.listResults(roundTask.id).map((result) => [result.id, result]))
@@ -708,7 +781,11 @@ export class AnalysisDatabase {
         }
       }
     }
-    const equalSet = <T>(actual: readonly T[], expected: readonly T[]) => actual.length === expected.length && actual.every((value) => new Set(expected).has(value))
+    const equalSet = <T>(actual: readonly T[], expected: readonly T[]) => {
+      const required = new Set(expected)
+      const received = new Set(actual)
+      return received.size === required.size && [...received].every((value) => required.has(value))
+    }
     if (!equalSet(references.candidateIds, candidateIds) || !equalSet(references.roundTaskIds, roundTaskIds) || !equalSet(references.resultIds, resultIds)) return { valid: false, error: '総評が参照する候補・ラウンド・証拠が固定スナップショットと一致しません。' }
     return { valid: true, basis: 'verified_summary_snapshot' }
   }
@@ -763,7 +840,7 @@ export class AnalysisDatabase {
     }
     if (task.phase === 2 && output.round) {
       const allowedSuggestionResults = new Set(currentResultIds)
-      if (task.cycleId) for (const round of this.listRounds(task.cycleId)) for (const result of this.listResults(round.taskId)) allowedSuggestionResults.add(result.id)
+      if (task.cycleId) for (const round of this.listRoundHistory(task.cycleId)) for (const result of this.listResults(round.taskId)) allowedSuggestionResults.add(result.id)
       if ((output.round.suggestions ?? []).some((suggestion) => suggestion.resultIds.some((id) => !allowedSuggestionResults.has(id)))) return { valid: false, error: '追加調査候補が別の調査サイクルまたは存在しないMCP検索結果を参照しています。', code: 'suggestion_reference_mismatch' }
     }
     if (task.phaseSummary !== undefined && !this.phaseOutputMatches(task, output)) return { valid: false, error: '検証済みフェーズ結果が既に保存されており、再保存内容が一致しません。', code: 'structured_result_conflict' }
@@ -818,6 +895,41 @@ export class AnalysisDatabase {
     return (this.db.prepare('SELECT * FROM analysis_rounds WHERE cycle_id=? ORDER BY round_number').all(cycleId) as unknown as RoundRow[]).map(roundFromRow)
   }
 
+  listRoundHistory(cycleId: string): AnalysisRoundRecord[] {
+    const rounds: AnalysisRoundRecord[][] = []
+    const seen = new Set<string>()
+    let cycle = this.getCycle(cycleId)
+    let throughRound = Infinity
+    while (cycle && !seen.has(cycle.id)) {
+      seen.add(cycle.id)
+      rounds.push(this.listRounds(cycle.id).filter((round) => round.roundNumber <= throughRound))
+      throughRound = Math.min(throughRound, cycle.forkThroughRound ?? Infinity)
+      cycle = cycle.parentCycleId ? this.getCycle(cycle.parentCycleId) : undefined
+    }
+    return rounds.reverse().flat()
+  }
+
+  createBranch(cycle: InvestigationCycleRecord, source: AnalysisTaskRecord, throughRound: number, taskInput: CreatePhaseChildInput, direction: string, suggestionIds: string[]) {
+    const now = new Date().toISOString()
+    const number = throughRound + 1
+    this.db.exec('BEGIN IMMEDIATE')
+    try {
+      this.db.prepare(`INSERT INTO investigation_cycles (id,root_task_id,candidate_id,status,current_round,selected_at,updated_at,parent_cycle_id,fork_task_id,fork_through_round)
+        VALUES (?,?,?,'active',?,?,?,?,?,?)`)
+        .run(cycle.id, cycle.rootTaskId, cycle.candidateId, number, now, now, source.cycleId!, source.id, throughRound)
+      const task = this.createPhaseChild({ ...taskInput, cycleId: cycle.id, roundNumber: number, taskKind: 'detail_round', phase: 2 })
+      this.insertRound(cycle.id, number, task.id, direction.split('\n')[0] || '追加調査', direction, suggestionIds, now)
+      this.db.prepare("INSERT INTO investigation_decisions (cycle_id,action,task_id,created_at) VALUES (?,'continue',?,?)").run(cycle.id, task.id, now)
+      this.db.exec('COMMIT')
+      return { cycle: this.getCycle(cycle.id)!, task }
+    } catch (error) { this.db.exec('ROLLBACK'); throw error }
+  }
+
+  private insertRound(cycleId: string, number: number, taskId: string, purpose: string, direction: string, suggestionIds: string[], now: string) {
+    this.db.prepare(`INSERT INTO analysis_rounds (id,cycle_id,round_number,task_id,purpose,direction,selected_suggestion_ids_json,new_findings_json,findings_json,hypotheses_json,contradictions_json,resolved_questions_json,unresolved_json,recommended_next_json,suggestions_json,created_at) VALUES (?,?,?,?,?,?,?,'[]','[]','[]','[]','[]','[]','[]','[]',?)`)
+      .run(randomUUID(), cycleId, number, taskId, purpose, direction, JSON.stringify(suggestionIds), now)
+  }
+
   listDecisions(cycleId: string): InvestigationDecisionRecord[] {
     return (this.db.prepare('SELECT * FROM investigation_decisions WHERE cycle_id=? ORDER BY id').all(cycleId) as unknown as DecisionRow[]).map(decisionFromRow)
   }
@@ -827,7 +939,7 @@ export class AnalysisDatabase {
   }
 
   createCycleWithRound(input: { cycleId: string; candidateId: string; rootTaskId: string; task: CreatePhaseChildInput; purpose: string }): { cycle: InvestigationCycleRecord; task: AnalysisTaskRecord; created: boolean } {
-    const existing = this.db.prepare('SELECT * FROM investigation_cycles WHERE root_task_id=? AND candidate_id=?').get(input.rootTaskId, input.candidateId) as unknown as CycleRow | undefined
+    const existing = this.db.prepare('SELECT * FROM investigation_cycles WHERE root_task_id=? AND candidate_id=? ORDER BY selected_at,id LIMIT 1').get(input.rootTaskId, input.candidateId) as unknown as CycleRow | undefined
     if (existing) {
       const round = this.db.prepare('SELECT task_id FROM analysis_rounds WHERE cycle_id=? ORDER BY round_number LIMIT 1').get(existing.id) as { task_id: string } | undefined
       return { cycle: cycleFromRow(existing), task: this.getTask(round?.task_id ?? '')!, created: false }
@@ -839,8 +951,7 @@ export class AnalysisDatabase {
         .run(input.cycleId, input.rootTaskId, input.candidateId, now, now)
       this.db.prepare('UPDATE phase_items SET selected_at=COALESCE(selected_at,?) WHERE id=?').run(now, input.candidateId)
       const task = this.createPhaseChild({ ...input.task, cycleId: input.cycleId, roundNumber: 1, taskKind: 'detail_round', phase: 2 })
-      this.db.prepare(`INSERT INTO analysis_rounds (id,cycle_id,round_number,task_id,purpose,direction,selected_suggestion_ids_json,new_findings_json,findings_json,hypotheses_json,contradictions_json,resolved_questions_json,unresolved_json,recommended_next_json,suggestions_json,created_at) VALUES (?,?,?,?,?,?,?,'[]','[]','[]','[]','[]','[]','[]','[]',?)`)
-        .run(randomUUID(), input.cycleId, 1, task.id, input.purpose, input.purpose, '[]', now)
+      this.insertRound(input.cycleId, 1, task.id, input.purpose, input.purpose, [], now)
       this.db.prepare(`INSERT INTO investigation_decisions (cycle_id,action,task_id,created_at) VALUES (?,'continue',?,?)`).run(input.cycleId, task.id, now)
       this.db.exec('COMMIT')
       return { cycle: this.getCycle(input.cycleId)!, task: this.getTask(task.id)!, created: true }
@@ -857,8 +968,7 @@ export class AnalysisDatabase {
     this.db.exec('BEGIN IMMEDIATE')
     try {
       const task = this.createPhaseChild({ ...taskInput, cycleId, roundNumber, taskKind: 'detail_round', phase: 2 })
-      this.db.prepare(`INSERT INTO analysis_rounds (id,cycle_id,round_number,task_id,purpose,direction,selected_suggestion_ids_json,new_findings_json,findings_json,hypotheses_json,contradictions_json,resolved_questions_json,unresolved_json,recommended_next_json,suggestions_json,created_at) VALUES (?,?,?,?,?,?,?,'[]','[]','[]','[]','[]','[]','[]','[]',?)`)
-        .run(randomUUID(), cycleId, roundNumber, task.id, purpose, direction, JSON.stringify(selectedSuggestionIds), now)
+      this.insertRound(cycleId, roundNumber, task.id, purpose, direction, selectedSuggestionIds, now)
       const action: InvestigationDecisionAction = cycle.status === 'held' ? 'resume' : 'continue'
       this.db.prepare('INSERT INTO investigation_decisions (cycle_id,action,task_id,created_at) VALUES (?,?,?,?)').run(cycleId, action, task.id, now)
       this.db.prepare("UPDATE investigation_cycles SET status='active',current_round=?,decision_at=?,updated_at=? WHERE id=?").run(roundNumber, now, now, cycleId)
@@ -891,7 +1001,7 @@ export class AnalysisDatabase {
     const cycles = options ? allCycles.filter((cycle) => cycle.id === options.cycleId) : allCycles
     if (options) {
       const cycle = cycles[0]
-      const target = cycle ? this.listRounds(cycle.id).find((round) => round.roundNumber === options.throughRoundNumber) : undefined
+      const target = cycle ? this.listRoundHistory(cycle.id).find((round) => round.roundNumber === options.throughRoundNumber) : undefined
       const targetTask = target ? this.getTask(target.taskId) : undefined
       if (!cycle || cycle.rootTaskId !== rootTaskId || !target || targetTask?.status !== 'completed') throw new Error('ROUND_CHECKPOINT_NOT_READY')
     } else if (!cycles.some((cycle) => cycle.status === 'closed' || cycle.status === 'summarized')) throw new Error('NO_CLOSED_CYCLE')
@@ -900,7 +1010,7 @@ export class AnalysisDatabase {
       rootTask: { id: root.id, index: root.index, period: root.period, summary: root.phaseSummary, facts: root.phaseFacts, inferences: root.phaseInferences, unverified: root.phaseUnverified },
       cycles: cycles.map((cycle) => {
         const candidate = this.getPhaseItemsByIds(rootTaskId, [cycle.candidateId])[0]
-        const rounds = this.listRounds(cycle.id).filter((round) => !options || round.roundNumber <= options.throughRoundNumber).map((round) => {
+        const rounds = this.listRoundHistory(cycle.id).filter((round) => !options || round.roundNumber <= options.throughRoundNumber).map((round) => {
           const task = this.getTask(round.taskId)
           const findings = task ? this.listPhaseItems(task.id, { limit: 100, offset: 0 }).items : []
           const linkedResultIds = new Set(findings.flatMap((finding) => finding.evidenceRefs.map((reference) => reference.resultId)))

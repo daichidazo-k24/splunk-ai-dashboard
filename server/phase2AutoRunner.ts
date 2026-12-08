@@ -38,6 +38,7 @@ interface RunnerOptions {
   turnTimeoutMs?: number
   retryDelaysMs?: number[]
   webSplunkSession?: { workerKey: string; token?: string }
+  requireWebCredentials?: boolean
 }
 
 interface PendingRequest {
@@ -288,6 +289,7 @@ export class Phase2AutoRunner implements Phase2AutoRunnerControl {
 
   private async pump() {
     if (this.stopped || this.pumping || this.active) return
+    if (this.options.requireWebCredentials && !this.options.webSplunkSession?.token) return
     this.pumping = true
     try {
       const task = this.options.database.claimNextQueuedAutomaticPhaseTask(this.owner, this.leaseMs, this.retryDelaysMs.length + 1, this.status.enabled, new Date(), [...this.webInitialIds])
@@ -304,6 +306,7 @@ export class Phase2AutoRunner implements Phase2AutoRunnerControl {
   }
 
   private async execute(task: AnalysisTaskRecord) {
+    const workerToken = this.options.webSplunkSession?.token
     const attempt = task.dispatchAttempts
     const phaseLabel = `Phase ${task.phase}`
     this.publishStatus({ enabled: this.status.enabled, state: 'connecting', currentTaskId: task.id, currentPhase: task.phase, attempt })
@@ -334,7 +337,7 @@ export class Phase2AutoRunner implements Phase2AutoRunnerControl {
       if (completed?.status === 'running' || completed?.status === 'cancelling') throw new Error('turn/completed was received but the task terminal state was not persisted.')
       this.publishStatus({ enabled: this.status.enabled, state: this.status.enabled ? 'idle' : 'disabled' })
     } catch (error) {
-      const message = this.safeError(error, `Codex App Server ${phaseLabel} auto-run failed.`)
+      const message = this.safeError(error, `Codex App Server ${phaseLabel} auto-run failed.`, workerToken)
       const current = this.options.database.getTask(task.id)
       if (current?.status === 'running' || current?.status === 'cancelling') {
         this.options.database.failRunningAutoPhaseTask(task.id, message)
@@ -385,8 +388,8 @@ export class Phase2AutoRunner implements Phase2AutoRunnerControl {
     this.options.hub.publish({ type: 'auto_runner_status' })
   }
 
-  private safeError(error: unknown, fallback: string): string {
+  private safeError(error: unknown, fallback: string, workerToken?: string): string {
     const raw = error instanceof Error ? error.message : fallback
-    return sanitizeForStorage(raw, [...this.secrets, this.options.webSplunkSession?.token ?? '']).slice(0, 4_000)
+    return sanitizeForStorage(raw, [...this.secrets, workerToken ?? '', this.options.webSplunkSession?.token ?? '']).slice(0, 4_000)
   }
 }

@@ -9,7 +9,8 @@ import { createApp } from './app.js'
 import { AnalysisDatabase } from './database.js'
 import { parsePhaseResult } from './phaseResult.js'
 import { buildMarkdownSummary } from './markdownReport.js'
-import type { AnalysisPhase, PhaseOutput } from './analysisTypes.js'
+import { WebSplunkSession } from './webSplunkSession.js'
+import type { AnalysisPhase, AnalysisTaskRecord, InvestigationCycleRecord, PhaseOutput } from './analysisTypes.js'
 
 function output(phase: AnalysisPhase, title: string): PhaseOutput {
   return {
@@ -40,6 +41,106 @@ function addVerifiedSearch(database: AnalysisDatabase, taskId: string) {
   database.addEvent(taskId, { type: 'mcp_tool', title: 'query', detail: 'completed', mcpServer: 'splunk', mcpTool: 'splunk_run_query', status: 'completed' })
   database.addResult(taskId, { mcpTool: 'splunk_run_query', spl: 'index=example | stats count by src_ip', result: [{ src_ip: '192.0.2.10', count: 3 }], evidence: 'completed MCP result' })
 }
+
+test('project definitions and credentials are isolated and History forks from the selected round', async () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'splunk-project-'))
+  const filename = path.join(directory, 'project.sqlite')
+  const database = new AnalysisDatabase(filename, { project: true })
+  const other = new AnalysisDatabase(path.join(directory, 'other.sqlite'), { project: true })
+  const session = new WebSplunkSession(() => [process.execPath])
+  const projectApiUrl = 'http://127.0.0.1:3001/api/projects/test/data'
+  const enqueued: string[] = []
+  const runner = {
+    getStatus: () => ({ enabled: true, state: 'idle' as const }),
+    setEnabled: () => ({ enabled: true, state: 'idle' as const }),
+    enqueueWebInitial: (id: string) => { enqueued.push(id) },
+    wake: () => {},
+    cancelTask: async () => { throw new Error('not used in this test') },
+  }
+  const server = createApp({ database, autoRunner: runner, webSplunkSession: session, projectApiUrl }).listen(0, '127.0.0.1')
+  await new Promise<void>((resolve) => server.once('listening', resolve))
+  const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}/api`
+  const send = (route: string, body: unknown, method = 'POST') => fetch(base + route, {
+    method, headers: { 'Content-Type': 'application/json', Origin: 'http://127.0.0.1:5173' }, body: JSON.stringify(body),
+  })
+  function complete(id: string, phase: 1 | 2, title: string) {
+    database.updateTask(id, { status: 'running' })
+    addVerifiedSearch(database, id)
+    const result = output(phase, title)
+    assert.equal(database.savePhaseOutput(id, result), true)
+    database.setFinalAnswer(id, JSON.stringify({ dashboardPhaseResult: result }))
+    database.updateTask(id, { status: 'completed' })
+  }
+  try {
+    const testCredential = crypto.randomUUID()
+    const input = { token: testCredential, index: 'example', objective: '元の目的', prohibitedOperations: '元の禁則事項' }
+    const initial = await send('/initial-analysis', input)
+    assert.equal(initial.status, 202)
+    const { id } = await initial.json() as { id: string }
+    assert.deepEqual(enqueued, [id])
+    assert.equal((await send('/initial-analysis', input)).status, 400)
+    complete(id, 1, '候補A')
+
+    const candidate = database.listPhaseItems(id, { limit: 10, offset: 0 }).items[0]!
+    session.clear()
+    const advancePath = `/analysis-tasks/${id}/advance`
+    assert.equal((await send(advancePath, { itemIds: [candidate.id] })).status, 409)
+    const credentialResponse = await send('/project-token', { token: testCredential })
+    assert.deepEqual(await credentialResponse.json(), { tokenReady: true })
+    const initialDetail = await (await send(advancePath, { itemIds: [candidate.id] })).json() as { tasks: AnalysisTaskRecord[]; cycles: InvestigationCycleRecord[] }
+    const round1 = initialDetail.tasks[0]!
+    const originalCycle = initialDetail.cycles[0]!
+    complete(round1.id, 2, '元のRound 1')
+    const round2Response = await send(`/investigation-cycles/${originalCycle.id}/rounds`, { direction: '元の調査を続行' })
+    const { task: round2 } = await round2Response.json() as { task: AnalysisTaskRecord }
+    complete(round2.id, 2, '元のRound 2')
+
+    const changedDefinition = { objective: '更新した分析目的', prohibitedOperations: '更新した禁則事項' }
+    assert.equal((await send('/project-definition', changedDefinition, 'PATCH')).status, 200)
+    const branchPath = `/analysis-tasks/${round1.id}/branch`
+    const branchResponse = await send(branchPath, { action: 'continue', direction: '別の調査方向' })
+    assert.equal(branchResponse.status, 201)
+    const branch = await branchResponse.json() as { task: AnalysisTaskRecord; cycle: InvestigationCycleRecord }
+    assert.equal(branch.task.roundNumber, 2)
+    assert.equal(branch.cycle.forkTaskId, round1.id)
+    assert.match(branch.task.codexPrompt ?? '', /更新した分析目的/)
+    assert.match(branch.task.codexPrompt ?? '', /更新した禁則事項/)
+    assert.ok(branch.task.codexPrompt?.includes(projectApiUrl))
+    assert.doesNotMatch(branch.task.codexPrompt ?? '', /元のRound 2/)
+    const context = await (await fetch(`${base}/investigation-cycles/${branch.cycle.id}/context`)).json() as { rounds: Array<{ task: AnalysisTaskRecord }> }
+    assert.deepEqual(context.rounds.map(({ task }) => task.id), [round1.id, branch.task.id])
+    assert.deepEqual(database.listRounds(originalCycle.id).map((round) => round.taskId), [round1.id, round2.id])
+
+    const replay = await (await send(branchPath, { action: 'replay' })).json() as { task: AnalysisTaskRecord; cycle: InvestigationCycleRecord }
+    assert.equal(replay.task.roundNumber, 1)
+    assert.deepEqual(database.listRoundHistory(replay.cycle.id).map((round) => round.taskId), [replay.task.id])
+    assert.equal(database.listPhaseItems(id, { limit: 10, offset: 0 }).items.length, 1)
+    assert.equal(database.getTask(round1.id)?.status, 'completed')
+    assert.equal(other.getProjectInitialTask(), undefined)
+    assert.equal(other.getProjectDefinition(), undefined)
+    assert.ok(!JSON.stringify(database.listTasks({ limit: 10, offset: 0 })).includes(testCredential))
+    complete(branch.task.id, 2, '分岐Round 2')
+    complete(replay.task.id, 2, '再実行Round 1')
+    const summaryResponse = await send(`/analysis-tasks/${id}/complete-phase2`, { confirm: true })
+    assert.equal(summaryResponse.status, 201)
+    const summary = await summaryResponse.json() as { task: AnalysisTaskRecord }
+    assert.equal(database.validateSummarySnapshotForTask(summary.task.id).valid, true)
+    const summaryRefs = parsePhaseResult(summary.task.codexPrompt?.split('\n').at(-1) ?? '', 3).value?.summaryReferences
+    assert.deepEqual(summaryRefs?.candidateIds, [candidate.id])
+    assert.equal(summaryRefs?.roundTaskIds.length, 4)
+    assert.equal(database.validateSummaryReferencesForTask(summary.task.id, summaryRefs).valid, true)
+    const reopened = new AnalysisDatabase(filename, { project: true })
+    try {
+      assert.deepEqual(reopened.getProjectDefinition(), changedDefinition)
+      assert.deepEqual(reopened.listRoundHistory(branch.cycle.id).map((round) => round.taskId), [round1.id, branch.task.id])
+    } finally { reopened.close() }
+  } finally {
+    await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()))
+    other.close()
+    database.close()
+    fs.rmSync(directory, { recursive: true, force: true })
+  }
+})
 
 test('phase result parser validates structured facts and selectors', () => {
   const valid = JSON.stringify({ dashboardPhaseResult: output(1, '候補A') })

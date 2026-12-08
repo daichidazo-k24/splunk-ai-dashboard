@@ -18,7 +18,7 @@ import {
   downloadAnalysisMarkdown,
   getInvestigationCycle,
   getSummarySnapshot,
-  retryPhase2Task,
+  branchFromHistory,
   retryPhase3Summary,
 } from '../services/analysisTaskService'
 import type {
@@ -335,18 +335,19 @@ export function PhaseWorkflow({ tasks, cycles, usage, onReturnToTasks, onGoHome 
   const [busy, setBusy] = useState(false)
   const [message, setMessage] = useState('')
 
-  const root = roots.find((task) => task.id === location.rootId) ?? roots[0]
+  const root = location.rootId ? roots.find((task) => task.id === location.rootId) : roots[0]
   const items = root?.phaseItems ?? []
   const rootCycles = useMemo(() => root ? cycles.filter((cycle) => cycle.rootTaskId === root.id) : [], [cycles, root])
   const candidate = items.find((item) => item.id === location.candidateId)
   const candidateCycles = useMemo(() => candidate ? rootCycles.filter((cycle) => cycle.candidateId === candidate.id).sort((left, right) => right.updatedAt.localeCompare(left.updatedAt)) : [], [candidate, rootCycles])
-  const selectedCycle = candidateCycles.find((cycle) => cycle.id === location.cycleId) ?? candidateCycles[0]
+  const selectedCycle = location.cycleId ? candidateCycles.find((cycle) => cycle.id === location.cycleId) : candidateCycles[0]
   const selectedDetail = selectedCycle ? details[selectedCycle.id] : undefined
   const sortedRounds = useMemo(() => [...(selectedDetail?.rounds ?? [])].sort((left, right) => left.roundNumber - right.roundNumber), [selectedDetail])
   const selectedRound = sortedRounds.find((round) => round.roundNumber === location.roundNumber) ?? sortedRounds.at(-1)
   const latestRound = sortedRounds.at(-1)
   const latestRoundTask = tasks.find((task) => task.id === latestRound?.taskId)
-  const cycleTasks = selectedCycle ? tasks.filter((task) => task.cycleId === selectedCycle.id && task.phase === 2) : []
+  const visibleRoundIds = new Set(sortedRounds.map((round) => round.taskId))
+  const cycleTasks = selectedCycle ? tasks.filter((task) => task.phase === 2 && (task.cycleId === selectedCycle.id || visibleRoundIds.has(task.id))) : []
   const candidateCycleIds = new Set(candidateCycles.map((cycle) => cycle.id))
   const candidateCycleTasks = tasks.filter((task) => task.cycleId && candidateCycleIds.has(task.cycleId) && task.phase === 2)
   const selectedRoundTask = selectedRound ? tasks.find((task) => task.id === selectedRound.taskId) : undefined
@@ -413,7 +414,8 @@ export function PhaseWorkflow({ tasks, cycles, usage, onReturnToTasks, onGoHome 
   </div>
 
   const phase2Active = tasks.some((task) => task.rootTaskId === root.id && task.phase === 2 && ['queued', 'running', 'cancelling'].includes(task.status))
-  const canCompletePhase2 = rootCycles.length > 0 && !phase2Active && !summaryTask
+  const hasOpenCycle = rootCycles.some((cycle) => cycle.status === 'active' || cycle.status === 'held' || !cycle.summaryTaskId)
+  const canCompletePhase2 = rootCycles.length > 0 && !phase2Active && (!summaryTask || hasOpenCycle)
   const allRounds = Object.values(details).flatMap((detail) => detail.rounds)
   const globalLatestRound = [...allRounds].sort((left, right) => right.createdAt.localeCompare(left.createdAt) || right.roundNumber - left.roundNumber)[0]
   const isGlobalLatestRound = selectedRound?.id === globalLatestRound?.id
@@ -424,7 +426,10 @@ export function PhaseWorkflow({ tasks, cycles, usage, onReturnToTasks, onGoHome 
 
   function retryRound(taskId: string) {
     if (window.confirm('失敗したラウンドを再実行しますか？ これまでの結果は履歴に残ります。')) {
-      void runAction(() => retryPhase2Task(taskId), 'このラウンドの再実行を登録しました。')
+      void runAction(async () => {
+        const result = await branchFromHistory(taskId, { action: 'replay' })
+        navigate({ cycleId: result.cycle.id, roundNumber: null, view: 'round' })
+      }, 'このラウンドの再実行を登録しました。')
     }
   }
 
@@ -455,7 +460,7 @@ export function PhaseWorkflow({ tasks, cycles, usage, onReturnToTasks, onGoHome 
     {message && <p role="status" className="panel p-4 text-sm">{message}</p>}
 
     {view !== 'report' && candidateCycles.length > 1 && <div className="flex flex-wrap gap-2">
-      {candidateCycles.map((cycle, index) => <button type="button" key={cycle.id} onClick={() => navigate({ cycleId: cycle.id, roundNumber: null })} aria-pressed={selectedCycle?.id === cycle.id} className={selectedCycle?.id === cycle.id ? 'primary-button' : 'secondary-button'}>サイクル {candidateCycles.length - index} · {cycleStatusLabels[cycle.status]}</button>)}
+      {candidateCycles.map((cycle, index) => <button type="button" key={cycle.id} onClick={() => navigate({ cycleId: cycle.id, roundNumber: null, view: 'round' })} aria-pressed={selectedCycle?.id === cycle.id} className={selectedCycle?.id === cycle.id ? 'primary-button' : 'secondary-button'}>{cycle.parentCycleId ? `分岐 ${candidateCycles.length - index}` : '最初の分析'} · {cycleStatusLabels[cycle.status]}</button>)}
     </div>}
 
     {view === 'requirements' && (selectedCycle
@@ -509,12 +514,11 @@ export function PhaseWorkflow({ tasks, cycles, usage, onReturnToTasks, onGoHome 
     </div>}
 
     <ScreenFooter onBack={goBack} onHome={onGoHome}>
-      {view === 'round' && (summaryTask
-        ? <button type="button" onClick={() => navigate({ view: 'report' })} className="framed-button">最終結果を開く</button>
-        : selectedRound && <>
-            <button type="button" onClick={() => navigate({ view: 'requirements' })} className="secondary-button">追加分析の要件へ</button>
-            {isGlobalLatestRound && <button type="button" disabled={busy || !canCompletePhase2} onClick={() => void finishAnalysis()} className="framed-button"><CheckCircle2 size={18} />分析終了</button>}
-          </>)}
+      {view === 'round' && summaryTask && <button type="button" onClick={() => navigate({ view: 'report' })} className="framed-button">最終結果を開く</button>}
+      {view === 'round' && selectedRound && <>
+        {selectedCycle && ['active', 'held'].includes(selectedCycle.status) && <button type="button" onClick={() => navigate({ view: 'requirements' })} className="secondary-button">追加分析の要件へ</button>}
+        {isGlobalLatestRound && canCompletePhase2 && <button type="button" disabled={busy} onClick={() => void finishAnalysis()} className="framed-button"><CheckCircle2 size={18} />分析終了</button>}
+      </>}
     </ScreenFooter>
   </div>
 }

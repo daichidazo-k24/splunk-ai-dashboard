@@ -32,6 +32,7 @@ export interface CollectorOptions {
   listenHost?: string
   listenPort?: number
   webSplunkSession?: WebSplunkSession
+  resolveProjectWorker?(key: string): { database: AnalysisDatabase; hub: RealtimeHub; session: WebSplunkSession } | undefined
 }
 
 function objectValue(value: unknown): JsonObject | undefined {
@@ -413,8 +414,10 @@ export class CodexAppServerCollector {
   }
 
   private bridge(client: WebSocket, workerKey?: string | string[]) {
-    const session = this.options.webSplunkSession
-    const normalizer = new CodexEventNormalizer(this.options.database, this.options.hub, session?.token)
+    const project = typeof workerKey === 'string' ? this.options.resolveProjectWorker?.(workerKey) : undefined
+    const session = project?.session ?? this.options.webSplunkSession
+    const workerToken = session?.token
+    const normalizer = new CodexEventNormalizer(project?.database ?? this.options.database, project?.hub ?? this.options.hub, workerToken)
     const child = session?.openWorker(workerKey)
     if (child) {
       const lines = createInterface({ input: child.stdout })
@@ -440,12 +443,13 @@ export class CodexAppServerCollector {
         try {
           const message: unknown = JSON.parse(line)
           normalizer.handleServerMessage(message)
-          this.handleServerDiagnostic(message)
+          if (!project) this.handleServerDiagnostic(message, workerToken)
           if (client.readyState === WebSocket.OPEN) client.send(line)
         } catch { client.close(1011) }
       })
       return
     }
+    if (project) { client.close(1008); return }
     const upstream = new WebSocket(this.options.targetUrl)
     const pending: Array<{ data: RawData; binary: boolean }> = []
     this.status = { ...this.status, clients: this.status.clients + 1 }
@@ -479,7 +483,7 @@ export class CodexAppServerCollector {
     upstream.on('error', (error) => { this.status = { ...this.status, state: 'error', lastError: error.message }; closeBoth(); this.options.hub.publish({ type: 'collector_status' }) })
   }
 
-  private handleServerDiagnostic(message: unknown) {
+  private handleServerDiagnostic(message: unknown, workerToken?: string) {
     const envelope = objectValue(message)
     if (envelope?.method !== 'mcpServer/startupStatus/updated') return
     const params = objectValue(envelope.params)
@@ -487,7 +491,7 @@ export class CodexAppServerCollector {
     const state = stringValue(params.status)
     if (!state || !['starting', 'ready', 'failed', 'cancelled'].includes(state)) return
     const error = stringValue(params.error)
-    const safeError = error ? sanitizeForStorage(error, [process.env.SPLUNK_MCP_TOKEN ?? '', this.options.webSplunkSession?.token ?? '']) : undefined
+    const safeError = error ? sanitizeForStorage(error, [process.env.SPLUNK_MCP_TOKEN ?? '', workerToken ?? '']) : undefined
     this.status = { ...this.status, splunkMcp: state as CollectorStatus['splunkMcp'], splunkMcpError: safeError }
     this.options.hub.publish({ type: 'collector_status' })
   }

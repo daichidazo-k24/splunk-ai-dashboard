@@ -1,7 +1,11 @@
 import type { CodexUsageWindow } from '../../shared/codexUsage'
+import type { OpenProject, ProjectDefinition } from '../../shared/projects'
 import type { AnalysisPhase, AnalysisRound, AnalysisTask, BackendConnectionStatus, CodexCollectorStatus, InvestigationCycle, InvestigationDecision, ManagedAnalysisResult, Phase2AutoRunnerStatus, PhaseItem, SplunkSearchExecution, SummarySnapshot, TaskEvent } from '../types'
 
-const API_BASE = '/api'
+function analysisApiBase() {
+  const project = new URLSearchParams(window.location.search).get('project')
+  return project ? `/api/projects/${encodeURIComponent(project)}/data` : '/api'
+}
 
 interface ApiTask {
   id: string; title: string; description?: string; index: string; period: string; source: 'codex_cli' | 'vscode' | 'manual' | 'dashboard'; status: AnalysisTask['status']; error?: string; createdAt: string; updatedAt: string; startedAt?: string; completedAt?: string; sessionId?: string; threadId?: string; turnId?: string; finalAnswer?: string; phase: AnalysisPhase; taskKind: AnalysisTask['taskKind']; parentTaskId?: string; rootTaskId?: string; cycleId?: string; roundNumber?: number; snapshotId?: string; inheritedSelection?: unknown; phaseSummary?: string; phaseFacts: string[]; phaseInferences: string[]; phaseUnverified: string[]; dispatchMode?: 'auto' | 'manual'; dispatchAttempts: number; dispatchNextAttemptAt?: string; dispatchError?: string; retryOfTaskId?: string; retryRootTaskId?: string; retryTargetTaskId?: string; retryAttempt: number; retryCount: number; eventCount: number; resultCount: number; phaseItemCount: number; lastMcpTool?: string; lastSpl?: string
@@ -70,7 +74,7 @@ function mapTask(task: ApiTask, events: ApiEvent[], results: ApiResult[], phaseI
 
 export async function getManagementHealth(): Promise<{ backend: BackendConnectionStatus; storage?: string; writeAuthConfigured?: boolean; message?: string; codexCollector?: CodexCollectorStatus; phase2AutoRunner?: Phase2AutoRunnerStatus }> {
   try {
-    const body = await json<{ storage?: { type: string; persistence: string }; writeAuthConfigured?: boolean; message?: string; codexCollector?: CodexCollectorStatus; phase2AutoRunner?: Phase2AutoRunnerStatus }>(`${API_BASE}/health`)
+    const body = await json<{ storage?: { type: string; persistence: string }; writeAuthConfigured?: boolean; message?: string; codexCollector?: CodexCollectorStatus; phase2AutoRunner?: Phase2AutoRunnerStatus }>(`${analysisApiBase()}/health`)
     return { backend: 'online', storage: body.storage ? `${body.storage.type} / ${body.storage.persistence}` : undefined, writeAuthConfigured: body.writeAuthConfigured, message: body.message, codexCollector: body.codexCollector, phase2AutoRunner: body.phase2AutoRunner }
   } catch (error) {
     return { backend: 'offline', message: error instanceof Error ? error.message : '管理APIへ接続できません。' }
@@ -78,88 +82,111 @@ export async function getManagementHealth(): Promise<{ backend: BackendConnectio
 }
 
 export function subscribeAnalysisTasks(onChange: () => void): () => void {
-  const source = new EventSource(`${API_BASE}/analysis-tasks/stream`)
+  const source = new EventSource(`${analysisApiBase()}/analysis-tasks/stream`)
   source.addEventListener('analysis-task', onChange)
   return () => source.close()
 }
 
 export async function getCodexUsage(): Promise<CodexUsageWindow[]> {
-  const { windows } = await json<{ windows: CodexUsageWindow[] }>(`${API_BASE}/codex-usage`)
+  const { windows } = await json<{ windows: CodexUsageWindow[] }>(`${analysisApiBase()}/codex-usage`)
   return windows
 }
 
-export async function startInitialAnalysis(input: {
-  token?: string; index: string; prohibitedOperations: string; objective: string
-}): Promise<{ id: string }> {
-  return json(`${API_BASE}/initial-analysis`, { method: 'POST', body: JSON.stringify(input) })
+export async function createProject(input: ProjectDefinition & { name: string; token: string; index: string }) {
+  return (await json<{ project: OpenProject }>('/api/projects/create', { method: 'POST', body: JSON.stringify(input) })).project
 }
 
-export async function listAllPhaseItems(taskId: string): Promise<PhaseItem[]> {
+export async function openProject() {
+  return (await json<{ project: OpenProject | null }>('/api/projects/open', { method: 'POST', body: '{}' })).project
+}
+
+export async function getOpenProject(id: string) {
+  return (await json<{ project: OpenProject }>(`/api/projects/${encodeURIComponent(id)}`)).project
+}
+
+export async function getProjectDefinition() {
+  return json<{ definition: ProjectDefinition; tokenReady: boolean }>(`${analysisApiBase()}/project-definition`)
+}
+
+export async function updateProjectDefinition(definition: ProjectDefinition) {
+  return (await json<{ definition: ProjectDefinition }>(`${analysisApiBase()}/project-definition`, { method: 'PATCH', body: JSON.stringify(definition) })).definition
+}
+
+export async function setProjectToken(token: string) {
+  return json<{ tokenReady: boolean }>(`${analysisApiBase()}/project-token`, { method: 'POST', body: JSON.stringify({ token }) })
+}
+
+export async function branchFromHistory(taskId: string, input: { action: 'replay' } | { action: 'continue'; direction: string }) {
+  return json<{ cycle: InvestigationCycle; task: ApiTask }>(`${analysisApiBase()}/analysis-tasks/${encodeURIComponent(taskId)}/branch`, { method: 'POST', body: JSON.stringify(input) })
+}
+
+export async function listAllPhaseItems(taskId: string, base = analysisApiBase()): Promise<PhaseItem[]> {
   const items: PhaseItem[] = []
   for (;;) {
-    const page = await listPhaseItems(taskId, 100, items.length)
+    const page = await listPhaseItems(taskId, 100, items.length, base)
     items.push(...page.items)
     if (page.items.length === 0 || items.length >= page.total) return items
   }
 }
 
 export async function listAnalysisTasks(): Promise<AnalysisTask[]> {
+  const base = analysisApiBase()
   const tasks: ApiTask[] = []
   for (;;) {
-    const page = await json<{ tasks: ApiTask[]; total: number }>(`${API_BASE}/analysis-tasks?limit=200&offset=${tasks.length}`)
+    const page = await json<{ tasks: ApiTask[]; total: number }>(`${base}/analysis-tasks?limit=200&offset=${tasks.length}`)
     tasks.push(...page.tasks)
     if (tasks.length >= page.total) break
   }
   return Promise.all(tasks.map(async (task) => {
     const [{ events }, { results }, { searches }, phaseItems] = await Promise.all([
-      json<{ events: ApiEvent[] }>(`${API_BASE}/analysis-tasks/${encodeURIComponent(task.id)}/events`),
-      json<{ results: ApiResult[] }>(`${API_BASE}/analysis-tasks/${encodeURIComponent(task.id)}/results`),
-      json<{ searches: SplunkSearchExecution[] }>(`${API_BASE}/analysis-tasks/${encodeURIComponent(task.id)}/searches`),
-      task.phaseItemCount > 0 ? listAllPhaseItems(task.id) : Promise.resolve([] as PhaseItem[]),
+      json<{ events: ApiEvent[] }>(`${base}/analysis-tasks/${encodeURIComponent(task.id)}/events`),
+      json<{ results: ApiResult[] }>(`${base}/analysis-tasks/${encodeURIComponent(task.id)}/results`),
+      json<{ searches: SplunkSearchExecution[] }>(`${base}/analysis-tasks/${encodeURIComponent(task.id)}/searches`),
+      task.phaseItemCount > 0 ? listAllPhaseItems(task.id, base) : Promise.resolve([] as PhaseItem[]),
     ])
     return mapTask(task, events, results, phaseItems, searches)
   }))
 }
 
-export async function listPhaseItems(taskId: string, limit: number, offset: number): Promise<{ items: PhaseItem[]; total: number }> {
-  return json<{ items: PhaseItem[]; total: number }>(`${API_BASE}/analysis-tasks/${encodeURIComponent(taskId)}/phase-items?limit=${limit}&offset=${offset}`)
+export async function listPhaseItems(taskId: string, limit: number, offset: number, base = analysisApiBase()): Promise<{ items: PhaseItem[]; total: number }> {
+  return json<{ items: PhaseItem[]; total: number }>(`${base}/analysis-tasks/${encodeURIComponent(taskId)}/phase-items?limit=${limit}&offset=${offset}`)
 }
 
 export async function advanceAnalysisPhase(taskId: string, itemIds: string[]): Promise<{ cycles: InvestigationCycle[]; tasks: ApiTask[] }> {
-  return json<{ cycles: InvestigationCycle[]; tasks: ApiTask[] }>(`${API_BASE}/analysis-tasks/${encodeURIComponent(taskId)}/advance`, { method: 'POST', body: JSON.stringify({ itemIds }) })
+  return json<{ cycles: InvestigationCycle[]; tasks: ApiTask[] }>(`${analysisApiBase()}/analysis-tasks/${encodeURIComponent(taskId)}/advance`, { method: 'POST', body: JSON.stringify({ itemIds }) })
 }
 
 export async function listInvestigationCycles(rootTaskId?: string): Promise<InvestigationCycle[]> {
   const query = rootTaskId ? `?rootTaskId=${encodeURIComponent(rootTaskId)}` : ''
-  return (await json<{ cycles: InvestigationCycle[] }>(`${API_BASE}/investigation-cycles${query}`)).cycles
+  return (await json<{ cycles: InvestigationCycle[] }>(`${analysisApiBase()}/investigation-cycles${query}`)).cycles
 }
 
 export async function getInvestigationCycle(id: string): Promise<{ cycle: InvestigationCycle; rounds: AnalysisRound[]; decisions: InvestigationDecision[] }> {
-  return json(`${API_BASE}/investigation-cycles/${encodeURIComponent(id)}`)
+  return json(`${analysisApiBase()}/investigation-cycles/${encodeURIComponent(id)}`)
 }
 
 export async function createNextRound(id: string, input: { suggestionIds: string[]; direction: string }): Promise<{ cycle: InvestigationCycle; task: ApiTask }> {
-  return json(`${API_BASE}/investigation-cycles/${encodeURIComponent(id)}/rounds`, { method: 'POST', body: JSON.stringify(input) })
+  return json(`${analysisApiBase()}/investigation-cycles/${encodeURIComponent(id)}/rounds`, { method: 'POST', body: JSON.stringify(input) })
 }
 
 export async function decideInvestigationCycle(id: string, action: 'hold' | 'finish', confirm = false): Promise<{ cycle: InvestigationCycle }> {
-  return json(`${API_BASE}/investigation-cycles/${encodeURIComponent(id)}/decision`, { method: 'POST', body: JSON.stringify({ action, ...(action === 'finish' ? { confirm } : {}) }) })
+  return json(`${analysisApiBase()}/investigation-cycles/${encodeURIComponent(id)}/decision`, { method: 'POST', body: JSON.stringify({ action, ...(action === 'finish' ? { confirm } : {}) }) })
 }
 
 export async function requestFinalSummary(rootTaskId: string): Promise<{ task: ApiTask; duplicate: boolean }> {
-  return json(`${API_BASE}/analysis-tasks/${encodeURIComponent(rootTaskId)}/summary`, { method: 'POST', body: JSON.stringify({ confirm: true }) })
+  return json(`${analysisApiBase()}/analysis-tasks/${encodeURIComponent(rootTaskId)}/summary`, { method: 'POST', body: JSON.stringify({ confirm: true }) })
 }
 
 export async function completePhase2AndRequestFinalSummary(rootTaskId: string): Promise<{ task: ApiTask; duplicate: boolean }> {
-  return json(`${API_BASE}/analysis-tasks/${encodeURIComponent(rootTaskId)}/complete-phase2`, { method: 'POST', body: JSON.stringify({ confirm: true }) })
+  return json(`${analysisApiBase()}/analysis-tasks/${encodeURIComponent(rootTaskId)}/complete-phase2`, { method: 'POST', body: JSON.stringify({ confirm: true }) })
 }
 
 export async function requestRoundSummary(cycleId: string, roundNumber: number): Promise<{ task: ApiTask; duplicate: boolean }> {
-  return json(`${API_BASE}/investigation-cycles/${encodeURIComponent(cycleId)}/rounds/${roundNumber}/summary`, { method: 'POST', body: JSON.stringify({ confirm: true }) })
+  return json(`${analysisApiBase()}/investigation-cycles/${encodeURIComponent(cycleId)}/rounds/${roundNumber}/summary`, { method: 'POST', body: JSON.stringify({ confirm: true }) })
 }
 
 export async function downloadAnalysisMarkdown(taskId: string): Promise<void> {
-  const response = await fetch(`${API_BASE}/analysis-tasks/${encodeURIComponent(taskId)}/report.md`, { headers: { Accept: 'text/markdown' } })
+  const response = await fetch(`${analysisApiBase()}/analysis-tasks/${encodeURIComponent(taskId)}/report.md`, { headers: { Accept: 'text/markdown' } })
   if (!response.ok) throw new Error(await errorMessage(response))
   const blob = await response.blob()
   const disposition = response.headers.get('content-disposition') ?? ''
@@ -171,21 +198,21 @@ export async function downloadAnalysisMarkdown(taskId: string): Promise<void> {
 }
 
 export async function getSummarySnapshot(id: string): Promise<SummarySnapshot> {
-  return (await json<{ snapshot: SummarySnapshot }>(`${API_BASE}/summary-snapshots/${encodeURIComponent(id)}`)).snapshot
+  return (await json<{ snapshot: SummarySnapshot }>(`${analysisApiBase()}/summary-snapshots/${encodeURIComponent(id)}`)).snapshot
 }
 
 export async function setPhase2AutoRun(enabled: boolean): Promise<Phase2AutoRunnerStatus> {
-  return (await json<{ runner: Phase2AutoRunnerStatus }>(`${API_BASE}/settings/phase2-auto-run`, { method: 'PATCH', body: JSON.stringify({ enabled }) })).runner
+  return (await json<{ runner: Phase2AutoRunnerStatus }>(`${analysisApiBase()}/settings/phase2-auto-run`, { method: 'PATCH', body: JSON.stringify({ enabled }) })).runner
 }
 
 export async function cancelPhase2Task(id: string): Promise<ApiTask> {
-  return (await json<{ task: ApiTask }>(`${API_BASE}/analysis-tasks/${encodeURIComponent(id)}/cancel`, { method: 'POST', body: '{}' })).task
+  return (await json<{ task: ApiTask }>(`${analysisApiBase()}/analysis-tasks/${encodeURIComponent(id)}/cancel`, { method: 'POST', body: '{}' })).task
 }
 
 export async function retryPhase2Task(id: string): Promise<{ task: ApiTask; source: ApiTask; created: boolean; runner: Phase2AutoRunnerStatus; collector?: CodexCollectorStatus; connectionWarning?: string }> {
-  return json(`${API_BASE}/analysis-tasks/${encodeURIComponent(id)}/retry`, { method: 'POST', body: '{}' })
+  return json(`${analysisApiBase()}/analysis-tasks/${encodeURIComponent(id)}/retry`, { method: 'POST', body: '{}' })
 }
 
 export async function retryPhase3Summary(id: string): Promise<{ task: ApiTask; source: ApiTask; created: boolean; runner: Phase2AutoRunnerStatus; collector?: CodexCollectorStatus; connectionWarning?: string }> {
-  return json(`${API_BASE}/analysis-tasks/${encodeURIComponent(id)}/retry-summary`, { method: 'POST', body: '{}' })
+  return json(`${analysisApiBase()}/analysis-tasks/${encodeURIComponent(id)}/retry-summary`, { method: 'POST', body: '{}' })
 }

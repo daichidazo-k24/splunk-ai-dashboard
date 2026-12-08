@@ -14,3 +14,5 @@ secrets/
 npm-debug.log*
 data/*.sqlite
 data/*.sqlite-*
+**/splunk-ai-dashboard.sqlite
+**/splunk-ai-dashboard.sqlite-*

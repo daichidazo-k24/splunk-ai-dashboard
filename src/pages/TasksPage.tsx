@@ -2,27 +2,40 @@ import { ArrowRight, Ban, ChevronRight, RotateCcw } from 'lucide-react'
 import { useRef, useState } from 'react'
 import { splunkSearchAnchorId } from '../../shared/splunkSearchCopy'
 import type { CodexUsageWindow } from '../../shared/codexUsage'
+import type { OpenProject } from '../../shared/projects'
 import { ScreenFooter, ScreenHeading } from '../components/Layout'
 import { ReportDownloadButton } from '../components/ReportDownloadButton'
+import { ProjectSettings } from '../components/ProjectSettings'
 import { SplunkSearchHistory } from '../components/SplunkSearchHistory'
 import { TaskStatusBadge } from '../components/StatusBadge'
 import { StructuredResult } from '../components/StructuredResult'
-import { cancelPhase2Task, retryPhase2Task } from '../services/analysisTaskService'
-import type { AnalysisTask } from '../types'
+import { branchFromHistory, cancelPhase2Task } from '../services/analysisTaskService'
+import type { AnalysisTask, InvestigationCycle } from '../types'
 
 const priorityLabels = { high: '高', medium: '中', low: '低' }
 
-export function TasksPage({ tasks, usage, onOpenAnalysis, onBack, onGoHome }: {
+export function TasksPage({ project, tasks, cycles, usage, onOpenAnalysis, onOpenCycle, onHistory, onBack, onGoHome }: {
+  project: OpenProject
   tasks: AnalysisTask[]
+  cycles: InvestigationCycle[]
   usage: CodexUsageWindow[]
   onOpenAnalysis: (rootId: string, candidateId: string) => void
+  onOpenCycle: (cycle: InvestigationCycle) => void
+  onHistory: () => void
   onBack: () => void
   onGoHome: () => void
 }) {
   const [selectedId, setSelectedId] = useState(() => new URL(window.location.href).searchParams.get('task') ?? '')
   const [actionBusy, setActionBusy] = useState(false)
   const [actionMessage, setActionMessage] = useState('')
-  const selected = tasks.find((task) => task.id === selectedId) ?? tasks[0]
+  const latestByCycle = cycles.map((cycle) => ({
+    cycle,
+    task: tasks.find((task) => task.cycleId === cycle.id && task.roundNumber === cycle.currentRound && !task.retryTargetTaskId),
+    candidate: tasks.find((task) => task.id === cycle.rootTaskId)?.phaseItems?.find((item) => item.id === cycle.candidateId),
+  }))
+  const latestIds = new Set(latestByCycle.flatMap(({ task }) => task ? [task.id] : []))
+  const listed = tasks.filter((task) => task.phase === 1 || latestIds.has(task.id))
+  const selected = tasks.find((task) => task.id === selectedId) ?? tasks.find((task) => task.id === project.initialTaskId) ?? listed[0]
 
   async function cancelSelected(task: AnalysisTask) {
     if (!window.confirm(`${task.instruction}をキャンセルしますか？`)) return
@@ -44,10 +57,8 @@ export function TasksPage({ tasks, usage, onOpenAnalysis, onBack, onGoHome }: {
     setActionBusy(true)
     setActionMessage('')
     try {
-      const result = await retryPhase2Task(task.id)
-      setSelectedId(result.task.id)
-      const message = result.created ? '再実行タスクを登録しました。' : '既存の再実行タスクを表示しました。'
-      setActionMessage(result.connectionWarning ? `${message} 接続状態: ${result.connectionWarning}` : message)
+      const result = await branchFromHistory(task.id, { action: 'replay' })
+      onOpenCycle(result.cycle)
     } catch (error) {
       setActionMessage(error instanceof Error ? error.message : '再実行タスクを作成できません。')
     } finally {
@@ -56,12 +67,27 @@ export function TasksPage({ tasks, usage, onOpenAnalysis, onBack, onGoHome }: {
   }
 
   return <div className="screen-page">
-    <ScreenHeading title="Go!!結果" status={selected && <TaskStatusBadge status={selected.status} />} usage={usage} />
+    <ScreenHeading title={`${project.name} · Task`} status={selected && <TaskStatusBadge status={selected.status} />} usage={usage} />
+    <ProjectSettings />
+    {latestByCycle.length > 0 && <section aria-label="分析の最新状態" className="space-y-2">
+      <h2 className="section-title">詳細分析の最新状態</h2>
+      <ul className="ruled-list">
+        {latestByCycle.map(({ cycle, task, candidate }) => <li key={cycle.id} className="ruled-entry">
+          <button type="button" className="ruled-entry-heading" onClick={() => onOpenCycle(cycle)}>
+            <span className="min-w-0">
+              <span>{candidate?.title ?? task?.instruction ?? '詳細分析'} · Round {cycle.currentRound}{cycle.parentCycleId ? '（分岐）' : ''}</span>
+              {task?.description && <span className="block truncate text-sm text-[var(--text-secondary)]">{task.description.split(/\r?\n/, 1)[0]}</span>}
+            </span>
+            <span className="flex items-center gap-2">{task && <TaskStatusBadge status={task.status} />}<ArrowRight size={16} /></span>
+          </button>
+        </li>)}
+      </ul>
+    </section>}
     {selected && <div className="flex flex-wrap items-end justify-between gap-3">
       <label className="min-w-0 max-w-lg flex-1 space-y-2">
         <span className="field-label">表示するタスク</span>
         <select value={selected.id} onChange={(event) => setSelectedId(event.target.value)} className="input-field">
-          {tasks.map((task) => <option key={task.id} value={task.id}>Phase {task.phase ?? 1} · {task.instruction}</option>)}
+          {(listed.some((task) => task.id === selected.id) ? listed : [selected, ...listed]).map((task) => <option key={task.id} value={task.id}>Phase {task.phase ?? 1} · {task.instruction}</option>)}
         </select>
       </label>
       <div className="flex flex-wrap gap-2">
@@ -74,7 +100,7 @@ export function TasksPage({ tasks, usage, onOpenAnalysis, onBack, onGoHome }: {
       ? <TaskDetail key={selected.id} task={selected} onOpenAnalysis={onOpenAnalysis} />
       : <p className="text-base text-[var(--text-secondary)]">初期分析を実行すると結果が表示されます。</p>}
     {selected && <div className="report-actions"><ReportDownloadButton key={selected.id} taskId={selected.id} /></div>}
-    <ScreenFooter onBack={onBack} onHome={onGoHome} />
+    <ScreenFooter onBack={onBack} onHome={onGoHome}><button type="button" className="framed-button" onClick={onHistory}>History</button></ScreenFooter>
   </div>
 }
 

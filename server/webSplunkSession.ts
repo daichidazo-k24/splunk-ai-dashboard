@@ -36,6 +36,10 @@ export class WebSplunkSession {
     if (token) this.credentials = { token, command: this.resolveCommand() }
   }
 
+  replace(token: string) {
+    this.credentials = { token, command: this.credentials?.command ?? this.resolveCommand() }
+  }
+
   openWorker(key: string | string[] | undefined) {
     if (key !== this.workerKey || !this.credentials) return undefined
     const { token, command: [executable, ...argumentsPrefix] } = this.credentials

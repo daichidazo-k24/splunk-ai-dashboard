@@ -22,6 +22,16 @@ export function isSplunkIndex(value: unknown): value is SplunkIndex {
   return typeof value === 'string' && SPLUNK_INDEXES.some((index) => index === value)
 }
 
+export function isFixedSplunkIndexName(name: string): boolean {
+  return /^[A-Za-z0-9_][A-Za-z0-9_.-]*$/.test(name)
+}
+
+export function parseSplunkIndexInput(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined
+  const name = value.trim().replace(/^index\s*=\s*/i, '')
+  return isFixedSplunkIndexName(name) ? name : undefined
+}
+
 export function isAnalysisPeriod(value: unknown): value is AnalysisPeriod {
   return typeof value === 'string' && ANALYSIS_PERIODS.some((period) => period === value)
 }

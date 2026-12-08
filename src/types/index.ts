@@ -49,6 +49,9 @@ export interface InvestigationDecision {
 }
 
 export interface InvestigationCycle {
+  parentCycleId?: string
+  forkTaskId?: string
+  forkThroughRound?: number
   id: string; rootTaskId: string; candidateId: string; status: InvestigationCycleStatus; currentRound: number; selectedAt: string; updatedAt: string; endedAt?: string; decisionAt?: string; summaryTaskId?: string; rounds?: AnalysisRound[]; decisions?: InvestigationDecision[]
 }
 

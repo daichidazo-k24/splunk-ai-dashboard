@@ -1,3 +1,5 @@
+import { isFixedSplunkIndexName } from '../shared/taskOptions.js'
+
 export const ALLOWED_SPLUNK_MCP_TOOLS = [
   'splunk_run_query',
   'splunk_get_indexes',
@@ -137,7 +139,7 @@ function extractIndexes(source: string): { indexes?: string[]; error?: string } 
     } else {
       while (cursor < source.length && !/[\s|,\])]/.test(source[cursor]!)) { value += source[cursor]; cursor += 1 }
     }
-    if (!/^[A-Za-z0-9_][A-Za-z0-9_.-]*$/.test(value)) return { error: `固定名ではないindex指定は許可されていません: ${value || '(empty)'}` }
+    if (!isFixedSplunkIndexName(value)) return { error: `固定名ではないindex指定は許可されていません: ${value || '(empty)'}` }
     indexes.push(value)
     index = cursor
   }

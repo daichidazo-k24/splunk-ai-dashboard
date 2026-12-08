@@ -219,7 +219,7 @@ async function startCollector(database: AnalysisDatabase, hub: RealtimeHub, targ
   return { collector, url: status.listenUrl! }
 }
 
-test('the web form queues Phase 1 and authenticates the isolated worker without saving the credential', async () => {
+test('the web form runs Phase 1 for a custom index without saving the credential', async () => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'web-phase1-'))
   const database = new AnalysisDatabase(path.join(directory, 'test.sqlite'))
   const hub = new RealtimeHub()
@@ -235,10 +235,10 @@ test('the web form queues Phase 1 and authenticates the isolated worker without 
     "  if (request.method === 'thread/start') send({ id: request.id, result: { thread: { id: 'web-thread' } } })",
     "  if (request.method !== 'turn/start') return",
     "  const prompt = request.params.input[0].text",
-    "  if (prompt.includes(token) || !prompt.includes('ユーザーが指定した禁止操作:') || !prompt.includes('監視端末を検索しない') || !prompt.includes('認証失敗を確認')) process.exit(1)",
+    "  if (prompt.includes(token) || !prompt.includes('固定対象 index=botsv1c') || !prompt.includes('ユーザーが指定した禁止操作:') || !prompt.includes('監視端末を検索しない') || !prompt.includes('認証失敗を確認')) process.exit(1)",
     "  const threadId = 'web-thread', turnId = 'web-turn'",
     "  send({ id: request.id, result: { turn: { id: turnId } } })",
-    "  send({ method: 'item/completed', params: { threadId, turnId, item: { id: 'query', type: 'mcpToolCall', server: 'splunk', tool: 'splunk_run_query', status: 'completed', arguments: { query: 'index=example | stats count', row_limit: 10 }, result: { structuredContent: [{ testValue: token }] } } } })",
+    "  send({ method: 'item/completed', params: { threadId, turnId, item: { id: 'query', type: 'mcpToolCall', server: 'splunk', tool: 'splunk_run_query', status: 'completed', arguments: { query: 'index=botsv1c | stats count', row_limit: 10 }, result: { structuredContent: [{ testValue: token }] } } } })",
     "  const result = { dashboardPhaseResult: { phase: 1, summary: 'Web initial result', facts: [], inferences: [], unverified: [], items: [] } }",
     "  send({ method: 'item/completed', params: { threadId, turnId, item: { id: 'answer', type: 'agentMessage', phase: 'final_answer', text: JSON.stringify(result) } } })",
     "  send({ method: 'turn/completed', params: { threadId, turn: { id: turnId, status: 'completed' } } })",
@@ -255,17 +255,24 @@ test('the web form queues Phase 1 and authenticates the isolated worker without 
   try {
     runner.start()
     const token = randomUUID()
-    const body = JSON.stringify({ index: 'example', period: '過去7日間', prohibitedOperations: '監視端末を検索しない ' + token, objective: '認証失敗を確認', token })
+    const input = { index: 'index=botsv1c', period: '過去7日間', prohibitedOperations: '監視端末を検索しない ' + token, objective: '認証失敗を確認', token }
+    const body = JSON.stringify(input)
+    const headers = { 'Content-Type': 'application/json', Origin: 'http://127.0.0.1:5173' }
     const denied = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body })
     assert.equal(denied.status, 403)
     assert.equal(webSplunkSession.token, undefined)
+    for (const index of ['index=bots*', 'botsv1c OR index=example', 'botsv1c | stats count']) {
+      const invalid = await fetch(url, { method: 'POST', headers, body: JSON.stringify({ ...input, index }) })
+      assert.equal(invalid.status, 400)
+    }
 
-    const response = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json', Origin: 'http://127.0.0.1:5173' }, body })
+    const response = await fetch(url, { method: 'POST', headers, body })
     assert.equal(response.status, 202)
     const { id } = await response.json() as { id: string }
     const task = await waitFor(() => database.getTask(id), (value) => value?.status === 'completed' || value?.status === 'failed')
     assert.equal(task?.status, 'completed', task?.error)
     assert.equal(task?.phaseSummary, 'Web initial result')
+    assert.equal(task?.index, 'botsv1c')
     assert.equal(task?.period, '過去24時間')
     assert.deepEqual(task?.inheritedSelection, { prohibitedOperations: '監視端末を検索しない [REDACTED]' })
     assert.equal(task?.resultCount, 1)

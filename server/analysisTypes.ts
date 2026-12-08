@@ -289,6 +289,9 @@ export interface CreatePhaseChildInput {
 }
 
 export interface InvestigationCycleRecord {
+  parentCycleId?: string
+  forkTaskId?: string
+  forkThroughRound?: number
   id: string
   rootTaskId: string
   candidateId: string

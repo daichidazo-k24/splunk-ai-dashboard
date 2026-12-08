@@ -3,7 +3,8 @@ import cors from 'cors'
 import express from 'express'
 import type { NextFunction, Request, Response } from 'express'
 import type { CodexUsageWindow } from '../shared/codexUsage.js'
-import { DEFAULT_WEB_ANALYSIS_PERIOD, isSplunkIndex } from '../shared/taskOptions.js'
+import { parseProjectDefinition, type ProjectDefinition } from '../shared/projects.js'
+import { DEFAULT_WEB_ANALYSIS_PERIOD, parseSplunkIndexInput } from '../shared/taskOptions.js'
 import { TASK_STATUSES } from './analysisTypes.js'
 import type { AnalysisTaskRecord } from './analysisTypes.js'
 import { parseCreateEvent, parseCreateResult, parseCreateTask, parsePhaseSelection, parseUpdateTask } from './analysisValidation.js'
@@ -17,7 +18,42 @@ import { buildDetailRoundPrompt, buildInitialAnalysisPrompt, buildSummaryPrompt,
 import { buildMarkdownSummary, buildMarkdownTask } from './markdownReport.js'
 import type { WebSplunkSession } from './webSplunkSession.js'
 
-interface AppOptions { database: AnalysisDatabase; writeToken?: string; liveEvents?: RealtimeHub; collectorStatus?: () => CollectorStatus; autoRunner?: Phase2AutoRunnerControl; readCodexUsage?: () => Promise<CodexUsageWindow[]>; webSplunkSession?: Pick<WebSplunkSession, 'authorize' | 'token'> }
+interface AppOptions { database: AnalysisDatabase; writeToken?: string; liveEvents?: RealtimeHub; collectorStatus?: () => CollectorStatus; autoRunner?: Phase2AutoRunnerControl; readCodexUsage?: () => Promise<CodexUsageWindow[]>; webSplunkSession?: Pick<WebSplunkSession, 'authorize' | 'token' | 'replace'>; projectApiUrl?: string }
+
+export function isDashboardJson(request: Request) {
+  return ['http://127.0.0.1:5173', 'http://localhost:5173'].includes(request.get('Origin') ?? '') && Boolean(request.is('application/json'))
+}
+
+function validMcpToken(value: unknown): value is string {
+  return typeof value === 'string' && value.length <= 4096 && /^[!-~]+$/.test(value)
+}
+
+export function parseInitialAnalysis(value: unknown) {
+  const definition = parseProjectDefinition(value)
+  if (!definition) return undefined
+  const { index: rawIndex, token } = value as Record<string, unknown>
+  const index = parseSplunkIndexInput(rawIndex)
+  if (!index || (token !== undefined && !validMcpToken(token))) return undefined
+  return { ...definition, index, token }
+}
+
+export function registerInitialAnalysis(options: AppOptions, input: NonNullable<ReturnType<typeof parseInitialAnalysis>>) {
+  const { database, projectApiUrl, webSplunkSession, autoRunner, liveEvents, writeToken } = options
+  if (!webSplunkSession || !autoRunner?.enqueueWebInitial) throw new Error('Webからの初期分析が利用できません。')
+  webSplunkSession.authorize(input.token)
+  const id = randomUUID()
+  const definition = sanitizeForStorage({ prohibitedOperations: input.prohibitedOperations, objective: input.objective }, [writeToken ?? '', process.env.SPLUNK_MCP_TOKEN ?? '', webSplunkSession.token ?? ''].filter(Boolean))
+  const period = DEFAULT_WEB_ANALYSIS_PERIOD
+  const task = database.createTask({
+    index: input.index, period, source: 'dashboard', title: (definition.objective.split(/\r?\n/, 1)[0] ?? '').slice(0, 200),
+  }, {
+    id, prohibitedOperations: definition.prohibitedOperations, projectDefinition: projectApiUrl ? definition : undefined,
+    prompt: buildInitialAnalysisPrompt({ ...definition, taskId: id, index: input.index, period }),
+  })
+  liveEvents?.publish({ type: 'task_changed', taskId: task.id })
+  autoRunner.enqueueWebInitial(task.id)
+  return task.id
+}
 
 function tokenMatches(actual: string, expected: string): boolean {
   const actualBuffer = Buffer.from(actual)
@@ -25,7 +61,8 @@ function tokenMatches(actual: string, expected: string): boolean {
   return actualBuffer.length === expectedBuffer.length && timingSafeEqual(actualBuffer, expectedBuffer)
 }
 
-export function createApp({ database, writeToken, liveEvents, collectorStatus, autoRunner, readCodexUsage, webSplunkSession }: AppOptions) {
+export function createApp(options: AppOptions) {
+  const { database, writeToken, liveEvents, collectorStatus, autoRunner, readCodexUsage, webSplunkSession, projectApiUrl } = options
   const app = express()
   const storageSecrets = () => [writeToken, process.env.SPLUNK_MCP_TOKEN, webSplunkSession?.token].filter((value): value is string => Boolean(value))
   app.disable('x-powered-by')
@@ -45,6 +82,13 @@ export function createApp({ database, writeToken, liveEvents, collectorStatus, a
     })
   })
   app.use(express.json({ limit: '768kb' }))
+  if (projectApiUrl) app.use((request, response, next) => {
+    if (request.method !== 'GET' && request.method !== 'HEAD' && !isDashboardJson(request)) {
+      response.status(403).json({ error: 'ダッシュボードから操作してください。' })
+      return
+    }
+    next()
+  })
 
   function requireWriteAuth(request: Request, response: Response, next: NextFunction) {
     if (!writeToken) { response.status(503).json({ error: 'DASHBOARD_WRITE_TOKENが未設定のため、書き込みAPIは無効です。' }); return }
@@ -58,9 +102,57 @@ export function createApp({ database, writeToken, liveEvents, collectorStatus, a
     return Array.isArray(request.params.id) ? request.params.id[0] ?? '' : request.params.id ?? ''
   }
 
+  function projectDefinition(): ProjectDefinition | undefined {
+    if (!projectApiUrl) return undefined
+    const saved = database.getProjectDefinition()
+    const root = database.getProjectInitialTask()
+    const selection = root?.inheritedSelection as { prohibitedOperations?: string } | undefined
+    return saved ?? { objective: root?.title ?? '', prohibitedOperations: selection?.prohibitedOperations ?? '' }
+  }
+
+  function requireProjectToken(response: Response) {
+    if (!projectApiUrl || webSplunkSession?.token) return true
+    response.status(409).json({ error: 'Task画面でSplunk MCPトークンを設定してください。' })
+    return false
+  }
+
+  function getPreviousRounds(cycleId: string, throughRound = Infinity) {
+    return database.listRoundHistory(cycleId).filter((round) => round.roundNumber <= throughRound)
+      .map((round) => ({ round, task: database.getTask(round.taskId), results: database.listResults(round.taskId) }))
+  }
+
+  if (projectApiUrl) {
+    app.get('/api/project-definition', (_request, response) => {
+      response.set('Cache-Control', 'no-store').json({ definition: projectDefinition(), tokenReady: Boolean(webSplunkSession?.token) })
+    })
+    app.patch('/api/project-definition', (request, response) => {
+      const definition = parseProjectDefinition(request.body)
+      if (!definition) { response.status(400).json({ error: '禁則事項と分析目的を確認してください。' }); return }
+      const saved = sanitizeForStorage(definition, storageSecrets())
+      database.setProjectDefinition(saved)
+      response.json({ definition: saved })
+    })
+    app.post('/api/project-token', (request, response) => {
+      response.set('Cache-Control', 'no-store')
+      if (!webSplunkSession) { response.status(503).json({ error: '分析ワーカーが無効です。' }); return }
+      const token: unknown = request.body?.token
+      if (!validMcpToken(token)) { response.status(400).json({ error: 'Splunk MCPトークンを確認してください。' }); return }
+      try {
+        webSplunkSession.replace(token)
+        autoRunner?.wake()
+        response.json({ tokenReady: true })
+      } catch (error) {
+        response.status(400).json({ error: error instanceof Error ? error.message : 'Splunk接続を準備できませんでした。' })
+      }
+    })
+  }
+
   function createFinalSummary(root: AnalysisTaskRecord) {
     const rootCycles = database.listCycles(root.id)
-    const existingId = rootCycles.map((cycle) => cycle.summaryTaskId).find((value): value is string => Boolean(value))
+    const existingId = rootCycles.every((cycle) => cycle.summaryTaskId)
+      ? rootCycles.map((cycle) => database.getTask(cycle.summaryTaskId!)).filter((task) => task !== undefined)
+        .sort((left, right) => right.createdAt.localeCompare(left.createdAt))[0]?.id
+      : undefined
     const existingTask = existingId ? database.getTask(existingId) : undefined
     const existingSnapshot = existingTask?.snapshotId ? database.getSummarySnapshot(existingTask.snapshotId) : undefined
     if (existingTask && existingSnapshot) {
@@ -75,7 +167,7 @@ export function createApp({ database, writeToken, liveEvents, collectorStatus, a
       return { task: taskForSnapshot, snapshot, duplicate: true }
     }
     const summaryTaskId = randomUUID()
-    const prompt = buildSummaryPrompt(root, snapshot, summaryTaskId)
+    const prompt = buildSummaryPrompt(root, snapshot, summaryTaskId, projectApiUrl, projectDefinition())
     const task = database.createPhaseChild({ id: summaryTaskId, parentTaskId: root.id, rootTaskId: root.id, phase: 3, taskKind: 'final_summary', snapshotId: snapshot.id, title: `総評: ${root.title}`.slice(0, 200), description: 'ユーザーの明示判断により固定スナップショットから作成する総評です。', index: root.index, period: root.period, inheritedSelection: { snapshotId: snapshot.id, cycleIds: snapshot.cycleIds }, codexPrompt: prompt })
     database.linkSummaryTask(snapshot, task)
     liveEvents?.publish({ type: 'task_changed', taskId: task.id })
@@ -100,33 +192,20 @@ export function createApp({ database, writeToken, liveEvents, collectorStatus, a
 
   app.post('/api/initial-analysis', (request, response) => {
     response.set('Cache-Control', 'no-store')
-    const origin = request.get('Origin')
-    if (!['http://127.0.0.1:5173', 'http://localhost:5173'].includes(origin ?? '') || !request.is('application/json')) {
+    if (!isDashboardJson(request)) {
       response.status(403).json({ error: 'ダッシュボードから操作してください。' }); return
     }
     if (!webSplunkSession || !autoRunner?.enqueueWebInitial) {
       response.status(503).json({ error: 'Webからの初期分析が利用できません。' }); return
     }
-    const { token, index, prohibitedOperations = '', objective } = request.body ?? {}
-    if (!isSplunkIndex(index) ||
-      typeof prohibitedOperations !== 'string' || prohibitedOperations.length > 2000 ||
-      typeof objective !== 'string' || !objective.trim() || objective.length > 2000 ||
-      (token !== undefined && (typeof token !== 'string' || token.length > 4096 || !/^[!-~]+$/.test(token)))) {
+    const input = parseInitialAnalysis(request.body)
+    if (!input) {
       response.status(400).json({ error: '入力したトークン、対象インデックス、禁止操作、分析目的を確認してください。' }); return
     }
-    try { webSplunkSession.authorize(token) }
+    try { response.status(202).json({ id: registerInitialAnalysis(options, input) }) }
     catch (error) {
       response.status(400).json({ error: error instanceof Error ? error.message : 'Splunk接続を準備できませんでした。' }); return
     }
-    const id = randomUUID()
-    const input = sanitizeForStorage({ prohibitedOperations: prohibitedOperations.trim(), objective: objective.trim() }, storageSecrets())
-    const period = DEFAULT_WEB_ANALYSIS_PERIOD
-    const task = database.createTask({
-      index, period, source: 'dashboard', title: (input.objective.split(/\r?\n/, 1)[0] ?? '').slice(0, 200),
-    }, { id, prohibitedOperations: input.prohibitedOperations, prompt: buildInitialAnalysisPrompt({ ...input, taskId: id, index, period }) })
-    liveEvents?.publish({ type: 'task_changed', taskId: task.id })
-    autoRunner.enqueueWebInitial(task.id)
-    response.status(202).json({ id: task.id })
   })
 
   app.patch('/api/settings/phase2-auto-run', (request, response) => {
@@ -156,6 +235,7 @@ export function createApp({ database, writeToken, liveEvents, collectorStatus, a
   }))
 
   app.post('/api/analysis-tasks', requireWriteAuth, (request, response) => {
+    if (projectApiUrl) { response.status(409).json({ error: 'プロジェクトの初期分析は作成時に登録されます。' }); return }
     const parsed = parseCreateTask(request.body)
     if (!parsed.value) { response.status(400).json({ error: parsed.error }); return }
     const task = database.createTask(sanitizeForStorage(parsed.value, storageSecrets()))
@@ -263,6 +343,7 @@ export function createApp({ database, writeToken, liveEvents, collectorStatus, a
   })
 
   app.post('/api/analysis-tasks/:id/advance', (request, response) => {
+    if (!requireProjectToken(response)) return
     const parsed = parsePhaseSelection(request.body)
     if (!parsed.value) { response.status(400).json({ error: parsed.error }); return }
     const parent = database.getTask(taskId(request))
@@ -276,7 +357,7 @@ export function createApp({ database, writeToken, liveEvents, collectorStatus, a
       const cycleId = randomUUID()
       const taskIdValue = randomUUID()
       const provisionalCycle = { id: cycleId, rootTaskId, candidateId: item.id, status: 'active' as const, currentRound: 1, selectedAt: new Date().toISOString(), updatedAt: new Date().toISOString() }
-      const prompt = buildDetailRoundPrompt({ root: parent, candidate: item, cycle: provisionalCycle, taskId: taskIdValue, roundNumber: 1, previous: [] })
+      const prompt = buildDetailRoundPrompt({ root: parent, candidate: item, cycle: provisionalCycle, taskId: taskIdValue, roundNumber: 1, previous: [], apiUrl: projectApiUrl, definition: projectDefinition() })
       return database.createCycleWithRound({
         cycleId, candidateId: item.id, rootTaskId, purpose: '選択候補の初回詳細分析',
         task: { id: taskIdValue, parentTaskId: parent.id, rootTaskId, phase: 2, title: `詳細分析 Round 1: ${item.title}`.slice(0, 200), description: '選択候補に対する初回詳細分析です。', index: parent.index, period: parent.period, inheritedSelection: [{ itemId: item.id, title: item.title, selector: item.selector }], codexPrompt: prompt },
@@ -296,7 +377,7 @@ export function createApp({ database, writeToken, liveEvents, collectorStatus, a
     const id = taskId(request)
     const cycle = database.getCycle(id)
     if (!cycle) { response.status(404).json({ error: '調査サイクルが見つかりません。' }); return }
-    response.json({ cycle, rounds: database.listRounds(id), decisions: database.listDecisions(id) })
+    response.json({ cycle, rounds: database.listRoundHistory(id), decisions: database.listDecisions(id) })
   })
 
   app.get('/api/investigation-cycles/:id/context', (request, response) => {
@@ -305,7 +386,7 @@ export function createApp({ database, writeToken, liveEvents, collectorStatus, a
     if (!cycle) { response.status(404).json({ error: '調査サイクルが見つかりません。' }); return }
     const root = database.getTask(cycle.rootTaskId)
     const candidate = root ? database.getPhaseItemsByIds(root.id, [cycle.candidateId])[0] : undefined
-    const rounds = database.listRounds(id).map((round) => ({ round, task: database.getTask(round.taskId), results: database.listResults(round.taskId), findings: database.listPhaseItems(round.taskId, { limit: 100, offset: 0 }).items, searches: database.listSplunkSearchExecutions(round.taskId) }))
+    const rounds = getPreviousRounds(id).map((entry) => ({ ...entry, findings: database.listPhaseItems(entry.round.taskId, { limit: 100, offset: 0 }).items, searches: database.listSplunkSearchExecutions(entry.round.taskId) }))
     response.json({ cycle, root, candidate, rounds, decisions: database.listDecisions(id) })
   })
 
@@ -316,6 +397,7 @@ export function createApp({ database, writeToken, liveEvents, collectorStatus, a
   })
 
   app.post('/api/investigation-cycles/:id/rounds/:roundNumber/summary', (request, response) => {
+    if (!requireProjectToken(response)) return
     if (!request.body || request.body.confirm !== true || Object.keys(request.body).some((key) => key !== 'confirm')) { response.status(400).json({ error: 'Round時点の総評作成にはconfirm=trueによる明示確認が必要です。' }); return }
     const cycle = database.getCycle(taskId(request))
     const roundNumber = Number(Array.isArray(request.params.roundNumber) ? request.params.roundNumber[0] : request.params.roundNumber)
@@ -328,7 +410,7 @@ export function createApp({ database, writeToken, liveEvents, collectorStatus, a
       const existing = database.getTaskBySnapshot(snapshot.id)
       if (existing) { response.json({ task: existing, snapshot, duplicate: true }); return }
       const summaryTaskId = randomUUID()
-      const prompt = buildSummaryPrompt(root, snapshot, summaryTaskId)
+      const prompt = buildSummaryPrompt(root, snapshot, summaryTaskId, projectApiUrl, projectDefinition())
       const task = database.createPhaseChild({ id: summaryTaskId, parentTaskId: root.id, rootTaskId: root.id, phase: 3, taskKind: 'final_summary', snapshotId: snapshot.id, title: `Round ${roundNumber}までの総評: ${root.title}`.slice(0, 200), description: `ユーザーの明示操作によりRound ${roundNumber}までの固定スナップショットから作成する中間総評です。`, index: root.index, period: root.period, inheritedSelection: { snapshotId: snapshot.id, scope: 'round_checkpoint', cycleId: cycle.id, throughRoundNumber: roundNumber }, codexPrompt: prompt })
       database.linkSummaryTask(snapshot, task)
       liveEvents?.publish({ type: 'task_changed', taskId: task.id })
@@ -360,6 +442,7 @@ export function createApp({ database, writeToken, liveEvents, collectorStatus, a
   })
 
   app.post('/api/investigation-cycles/:id/rounds', (request, response) => {
+    if (!requireProjectToken(response)) return
     const body = request.body as { suggestionIds?: unknown; direction?: unknown }
     if (!body || typeof body !== 'object' || Array.isArray(body) || Object.keys(body).some((key) => !['suggestionIds', 'direction'].includes(key))) { response.status(400).json({ error: '追加ラウンドには調査候補IDと方向性だけを指定できます。' }); return }
     const suggestionIds = body.suggestionIds === undefined ? [] : Array.isArray(body.suggestionIds) && body.suggestionIds.length <= 5 && body.suggestionIds.every((value) => typeof value === 'string' && /^[A-Za-z0-9_-]{1,100}$/.test(value)) ? body.suggestionIds as string[] : undefined
@@ -371,8 +454,7 @@ export function createApp({ database, writeToken, liveEvents, collectorStatus, a
     const root = database.getTask(cycle.rootTaskId)
     const candidate = root ? database.getPhaseItemsByIds(root.id, [cycle.candidateId])[0] : undefined
     if (!root || !candidate) { response.status(409).json({ error: '調査対象候補または初期調査タスクを参照できません。' }); return }
-    const rounds = database.listRounds(cycle.id)
-    const previous = rounds.map((round) => ({ round, task: database.getTask(round.taskId), results: database.listResults(round.taskId) }))
+    const previous = getPreviousRounds(cycle.id)
     const last = previous.at(-1)
     if (last?.task && !['completed', 'failed', 'cancelled'].includes(last.task.status)) { response.status(409).json({ error: '実行中またはqueuedのラウンドがあるため追加できません。' }); return }
     const roundNumber = cycle.currentRound + 1
@@ -383,7 +465,7 @@ export function createApp({ database, writeToken, liveEvents, collectorStatus, a
     const directionParts = [...selectedSuggestions.map((suggestion) => `${suggestion.title}: ${suggestion.purpose}`), ...(freeDirection ? [freeDirection] : [])]
     const direction = sanitizeForStorage(directionParts.join('\n').slice(0, 4_000), storageSecrets())
     const purpose = direction.split('\n')[0]?.slice(0, 4_000) || 'ユーザー指定の追加調査'
-    const prompt = buildDetailRoundPrompt({ root, candidate, cycle, taskId: taskIdValue, roundNumber, direction, selectedSuggestionIds: suggestionIds, previous })
+    const prompt = buildDetailRoundPrompt({ root, candidate, cycle, taskId: taskIdValue, roundNumber, direction, selectedSuggestionIds: suggestionIds, previous, apiUrl: projectApiUrl, definition: projectDefinition() })
     try {
       const created = database.createNextRound(cycle.id, { id: taskIdValue, parentTaskId: last?.task?.id ?? root.id, rootTaskId: root.id, phase: 2, title: `詳細分析 Round ${roundNumber}: ${candidate.title}`.slice(0, 200), description: purpose, index: root.index, period: root.period, inheritedSelection: { candidate: { itemId: candidate.id, title: candidate.title, selector: candidate.selector }, direction, selectedSuggestionIds: suggestionIds }, codexPrompt: prompt }, purpose, direction, suggestionIds)
       liveEvents?.publish({ type: 'task_changed', taskId: created.task.id })
@@ -392,6 +474,48 @@ export function createApp({ database, writeToken, liveEvents, collectorStatus, a
     } catch (error) {
       const code = error instanceof Error ? error.message : ''
       response.status(code === 'ACTIVE_ROUND_EXISTS' ? 409 : 400).json({ error: code === 'ACTIVE_ROUND_EXISTS' ? '実行中のラウンドがあります。' : '追加ラウンドを作成できません。' })
+    }
+  })
+
+  if (projectApiUrl) app.post('/api/analysis-tasks/:id/branch', (request, response) => {
+    if (!requireProjectToken(response)) return
+    const { action, direction: rawDirection } = request.body ?? {}
+    if ((action !== 'replay' && action !== 'continue') ||
+        (action === 'continue' && (typeof rawDirection !== 'string' || !rawDirection.trim() || rawDirection.length > 4000 || rawDirection.includes('\0')))) {
+      response.status(400).json({ error: '履歴からの操作と、新しい調査の方向性を確認してください。' }); return
+    }
+    const source = database.getTask(taskId(request))
+    const parentCycle = source?.cycleId ? database.getCycle(source.cycleId) : undefined
+    const root = parentCycle ? database.getTask(parentCycle.rootTaskId) : undefined
+    const candidate = root && parentCycle ? database.getPhaseItemsByIds(root.id, [parentCycle.candidateId])[0] : undefined
+    if (!source || source.phase !== 2 || !source.roundNumber || !parentCycle || !root || !candidate?.selector ||
+        !(action === 'continue' ? source.status === 'completed' : ['completed', 'failed', 'cancelled'].includes(source.status))) {
+      response.status(409).json({ error: '分岐元の保存済みラウンドを確認できません。' }); return
+    }
+    const storedRound = database.listRounds(parentCycle.id).find((round) => round.taskId === source.id)
+    const historicalSelection = source.inheritedSelection as { direction?: string; selectedSuggestionIds?: string[] } | undefined
+    const suggestionIds = action === 'replay' ? storedRound?.selectedSuggestionIds ?? historicalSelection?.selectedSuggestionIds ?? [] : []
+    const direction = sanitizeForStorage(
+      action === 'replay' ? storedRound?.direction ?? historicalSelection?.direction ?? source.description ?? '選択候補の初回詳細分析' : rawDirection.trim(),
+      storageSecrets(),
+    )
+    const throughRound = source.roundNumber - (action === 'replay' ? 1 : 0)
+    const previous = getPreviousRounds(parentCycle.id, throughRound)
+    const now = new Date().toISOString()
+    const cycle = { id: randomUUID(), rootTaskId: root.id, candidateId: candidate.id, status: 'active' as const, currentRound: throughRound + 1, selectedAt: now, updatedAt: now }
+    const id = randomUUID()
+    const prompt = buildDetailRoundPrompt({ root, candidate, cycle, taskId: id, roundNumber: throughRound + 1, direction, selectedSuggestionIds: suggestionIds, previous, apiUrl: projectApiUrl, definition: projectDefinition(), replay: action === 'replay' })
+    try {
+      const created = database.createBranch(cycle, source, throughRound, {
+        id, phase: 2, parentTaskId: source.id, rootTaskId: root.id, index: root.index, period: root.period,
+        title: `${action === 'replay' ? '再実行' : '分岐'} Round ${throughRound + 1}: ${candidate.title}`.slice(0, 200),
+        description: direction, inheritedSelection: { candidate: { itemId: candidate.id, title: candidate.title, selector: candidate.selector }, direction, selectedSuggestionIds: suggestionIds }, codexPrompt: prompt,
+      }, direction, suggestionIds)
+      liveEvents?.publish({ type: 'task_changed', taskId: created.task.id })
+      autoRunner?.wake()
+      response.status(201).json(created)
+    } catch {
+      response.status(409).json({ error: '履歴から新しい分析タスクを作成できません。' })
     }
   })
 
@@ -410,6 +534,7 @@ export function createApp({ database, writeToken, liveEvents, collectorStatus, a
   })
 
   app.post('/api/analysis-tasks/:id/summary', (request, response) => {
+    if (!requireProjectToken(response)) return
     if (!request.body || request.body.confirm !== true || Object.keys(request.body).some((key) => key !== 'confirm')) { response.status(400).json({ error: '総評開始にはconfirm=trueによる明示確認が必要です。' }); return }
     const root = database.getTask(taskId(request))
     if (!root || root.phase !== 1) { response.status(404).json({ error: 'Phase 1のルートタスクが見つかりません。' }); return }
@@ -423,18 +548,12 @@ export function createApp({ database, writeToken, liveEvents, collectorStatus, a
   })
 
   app.post('/api/analysis-tasks/:id/complete-phase2', (request, response) => {
+    if (!requireProjectToken(response)) return
     if (!request.body || request.body.confirm !== true || Object.keys(request.body).some((key) => key !== 'confirm')) { response.status(400).json({ error: 'Phase 2終了とPhase 3開始にはconfirm=trueによる明示確認が必要です。' }); return }
     const root = database.getTask(taskId(request))
     if (!root || root.phase !== 1) { response.status(404).json({ error: 'Phase 1のルートタスクが見つかりません。' }); return }
     const cycles = database.listCycles(root.id)
     if (cycles.length === 0) { response.status(409).json({ error: 'Phase 2の詳細分析サイクルがないためPhase 3へ進めません。' }); return }
-    const existingId = cycles.map((cycle) => cycle.summaryTaskId).find((value): value is string => Boolean(value))
-    const existingTask = existingId ? database.getTask(existingId) : undefined
-    if (existingTask?.snapshotId && database.getSummarySnapshot(existingTask.snapshotId)) {
-      const result = createFinalSummary(root)
-      response.json(result)
-      return
-    }
     if (cycles.some((cycle) => ['active', 'held'].includes(cycle.status) && database.hasActiveRound(cycle.id))) { response.status(409).json({ error: '実行中のRoundがあるためPhase 2を終了できません。完了またはキャンセル後に再実行してください。' }); return }
     try {
       for (const cycle of cycles) {
@@ -466,6 +585,7 @@ export function createApp({ database, writeToken, liveEvents, collectorStatus, a
   })
 
   app.post('/api/analysis-tasks/:id/retry', (request, response) => {
+    if (projectApiUrl) { response.status(409).json({ error: 'プロジェクトの再実行は保存済みラウンドから開始してください。' }); return }
     if (!autoRunner) { response.status(503).json({ error: 'Phase 2自動実行ワーカーが無効です。再実行タスクは作成していません。' }); return }
     const runner = autoRunner.getStatus()
     if (!runner.enabled) { response.status(409).json({ error: 'Phase 2自動実行がOFFです。ONにしてから再実行してください。', runner }); return }
@@ -501,11 +621,14 @@ export function createApp({ database, writeToken, liveEvents, collectorStatus, a
   })
 
   app.post('/api/analysis-tasks/:id/retry-summary', (request, response) => {
+    if (!requireProjectToken(response)) return
     if (!autoRunner) { response.status(503).json({ error: 'Phase 3自動実行ワーカーが無効です。再実行タスクは作成していません。' }); return }
     if (!request.body || typeof request.body !== 'object' || Array.isArray(request.body) || Object.keys(request.body).length !== 0) { response.status(400).json({ error: '総評の再実行要求は空JSONにしてください。' }); return }
     const sourceId = taskId(request)
     try {
-      const retried = database.createPhase3Retry(sourceId, PHASE3_RESULT_CONTRACT)
+      const retried = database.createPhase3Retry(sourceId, PHASE3_RESULT_CONTRACT, projectApiUrl
+        ? (root, snapshot, id) => buildSummaryPrompt(root, snapshot, id, projectApiUrl, projectDefinition())
+        : undefined)
       liveEvents?.publish({ type: 'task_changed', taskId: retried.task.id })
       autoRunner.wake()
       const runner = autoRunner.getStatus()
