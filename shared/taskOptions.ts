@@ -16,6 +16,7 @@ export const ANALYSIS_PERIODS = [
 
 export type SplunkIndex = (typeof SPLUNK_INDEXES)[number]
 export type AnalysisPeriod = (typeof ANALYSIS_PERIODS)[number]
+export const DEFAULT_WEB_ANALYSIS_PERIOD: AnalysisPeriod = '過去24時間'
 
 export function isSplunkIndex(value: unknown): value is SplunkIndex {
   return typeof value === 'string' && SPLUNK_INDEXES.some((index) => index === value)

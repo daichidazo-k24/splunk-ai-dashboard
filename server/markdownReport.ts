@@ -1,4 +1,4 @@
-import type { AnalysisTaskRecord, SummarySnapshotRecord } from './analysisTypes.js'
+import type { AnalysisResultRecord, AnalysisTaskRecord, PhaseItemRecord, SplunkSearchExecutionRecord, SummarySnapshotRecord } from './analysisTypes.js'
 
 type SnapshotResult = { id?: number; spl?: string; earliestTime?: string; latestTime?: string; evidence?: string }
 type SnapshotFinding = { title?: string; overview?: string; facts?: string[]; inferences?: string[]; unverified?: string[]; evidenceRefs?: Array<{ resultId?: number; relationship?: string; note?: string; verificationGroup?: string; requiredForConclusion?: boolean; effect?: string }> }
@@ -10,7 +10,58 @@ function bullets(values: string[] | undefined, empty = 'なし'): string {
   return values?.length ? values.map((value) => `- ${value}`).join('\n') : `- ${empty}`
 }
 
-function codeFence(value: string): string { return `\n\`\`\`\`spl\n${value}\n\`\`\`\`\n` }
+function codeFence(value: string, language = 'spl'): string {
+  const length = (value.match(/`+/g) ?? []).reduce((minimum, run) => Math.max(minimum, run.length + 1), 3)
+  const fence = '`'.repeat(length)
+  return `\n${fence}${language}\n${value}\n${fence}\n`
+}
+
+export function buildMarkdownTask({ task, findings, searches, results }: {
+  task: AnalysisTaskRecord
+  findings: PhaseItemRecord[]
+  searches: SplunkSearchExecutionRecord[]
+  results: AnalysisResultRecord[]
+}): string {
+  const status = { completed: '完了', queued: '待機中', running: '実行中', failed: '失敗', cancelling: 'キャンセル中', cancelled: 'キャンセル済み' }
+  const priority = { high: '高', medium: '中', low: '低' }
+  const lines = [
+    `# ${task.title}`, '',
+    `- 状態: ${status[task.status]}`,
+    `- タスク ID: ${task.id}`,
+    `- フェーズ: Phase ${task.phase}${task.roundNumber ? ` / Round ${task.roundNumber}` : ''}`,
+    `- 対象インデックス: ${task.index}`,
+    `- 対象期間: ${task.period}`,
+    `- 更新日時: ${task.updatedAt}`, '',
+    '## 結果の概要', '', task.phaseSummary ?? task.finalAnswer ?? '結果の概要はまだありません。', '',
+  ]
+  const error = task.error ?? task.dispatchError
+  if (error) lines.push('## エラー情報', '', error, '')
+  lines.push('## 確認済みの事実', '', bullets(task.phaseFacts), '', '## 推論', '', bullets(task.phaseInferences), '', '## 未確認事項', '', bullets(task.phaseUnverified), '')
+
+  lines.push('## 分析項目', '')
+  if (!findings.length) lines.push('記録なし', '')
+  for (const finding of findings) {
+    lines.push(`### ${finding.title}`, '', finding.overview, '', `- 優先度: ${priority[finding.recommendation]}`, `- 判断根拠: ${finding.evidence.join(' / ') || '記録なし'}`, '')
+    lines.push('**事実**', '', bullets(finding.facts), '', '**推論**', '', bullets(finding.inferences), '', '**未確認**', '', bullets(finding.unverified), '')
+  }
+
+  lines.push('## 使用した SPL', '')
+  if (!searches.length) lines.push('記録なし', '')
+  for (const search of searches) {
+    const searchStatus = search.status === 'completed' ? '成功' : search.status === 'failed' ? '失敗' : '実行中'
+    lines.push(`### ${search.splNumber} · ${searchStatus}`, '',
+      `- 検索期間: ${search.earliestTime ?? '記録なし'} ～ ${search.latestTime ?? '記録なし'}`,
+      `- 保存結果 ID: ${search.resultId ?? 'なし'}`, '')
+    if (search.spl) lines.push(codeFence(search.spl))
+    if (search.error) lines.push(search.error, '')
+  }
+
+  if (results.length) lines.push('## 保存済み検索結果', '')
+  for (const result of results) {
+    lines.push(`### MCP 結果 #${result.id}`, '', result.summary ?? '', result.evidence, '', codeFence(JSON.stringify(result.result, null, 2) ?? 'null', 'json'))
+  }
+  return lines.join('\n')
+}
 
 export function buildMarkdownSummary(task: AnalysisTaskRecord, snapshot: SummarySnapshotRecord): string {
   const payload = snapshot.payload as SnapshotPayload

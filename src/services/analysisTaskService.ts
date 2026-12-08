@@ -1,3 +1,4 @@
+import type { CodexUsageWindow } from '../../shared/codexUsage'
 import type { AnalysisPhase, AnalysisRound, AnalysisTask, BackendConnectionStatus, CodexCollectorStatus, InvestigationCycle, InvestigationDecision, ManagedAnalysisResult, Phase2AutoRunnerStatus, PhaseItem, SplunkSearchExecution, SummarySnapshot, TaskEvent } from '../types'
 
 const API_BASE = '/api'
@@ -82,6 +83,26 @@ export function subscribeAnalysisTasks(onChange: () => void): () => void {
   return () => source.close()
 }
 
+export async function getCodexUsage(): Promise<CodexUsageWindow[]> {
+  const { windows } = await json<{ windows: CodexUsageWindow[] }>(`${API_BASE}/codex-usage`)
+  return windows
+}
+
+export async function startInitialAnalysis(input: {
+  token?: string; index: string; prohibitedOperations: string; objective: string
+}): Promise<{ id: string }> {
+  return json(`${API_BASE}/initial-analysis`, { method: 'POST', body: JSON.stringify(input) })
+}
+
+export async function listAllPhaseItems(taskId: string): Promise<PhaseItem[]> {
+  const items: PhaseItem[] = []
+  for (;;) {
+    const page = await listPhaseItems(taskId, 100, items.length)
+    items.push(...page.items)
+    if (page.items.length === 0 || items.length >= page.total) return items
+  }
+}
+
 export async function listAnalysisTasks(): Promise<AnalysisTask[]> {
   const tasks: ApiTask[] = []
   for (;;) {
@@ -94,7 +115,7 @@ export async function listAnalysisTasks(): Promise<AnalysisTask[]> {
       json<{ events: ApiEvent[] }>(`${API_BASE}/analysis-tasks/${encodeURIComponent(task.id)}/events`),
       json<{ results: ApiResult[] }>(`${API_BASE}/analysis-tasks/${encodeURIComponent(task.id)}/results`),
       json<{ searches: SplunkSearchExecution[] }>(`${API_BASE}/analysis-tasks/${encodeURIComponent(task.id)}/searches`),
-      task.phaseItemCount > 0 ? listPhaseItems(task.id, 100, 0).then((value) => value.items) : Promise.resolve([] as PhaseItem[]),
+      task.phaseItemCount > 0 ? listAllPhaseItems(task.id) : Promise.resolve([] as PhaseItem[]),
     ])
     return mapTask(task, events, results, phaseItems, searches)
   }))
@@ -137,12 +158,12 @@ export async function requestRoundSummary(cycleId: string, roundNumber: number):
   return json(`${API_BASE}/investigation-cycles/${encodeURIComponent(cycleId)}/rounds/${roundNumber}/summary`, { method: 'POST', body: JSON.stringify({ confirm: true }) })
 }
 
-export async function downloadSummaryMarkdown(taskId: string): Promise<void> {
+export async function downloadAnalysisMarkdown(taskId: string): Promise<void> {
   const response = await fetch(`${API_BASE}/analysis-tasks/${encodeURIComponent(taskId)}/report.md`, { headers: { Accept: 'text/markdown' } })
   if (!response.ok) throw new Error(await errorMessage(response))
   const blob = await response.blob()
   const disposition = response.headers.get('content-disposition') ?? ''
-  const filename = /filename="([^"]+)"/.exec(disposition)?.[1] ?? `splunk-analysis-summary-${taskId.slice(0, 8)}.md`
+  const filename = /filename="([^"]+)"/.exec(disposition)?.[1] ?? `splunk-analysis-${taskId.slice(0, 8)}.md`
   const url = URL.createObjectURL(blob)
   const anchor = document.createElement('a')
   anchor.href = url; anchor.download = filename; document.body.appendChild(anchor); anchor.click(); anchor.remove()

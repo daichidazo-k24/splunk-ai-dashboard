@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { WebSocket, type RawData } from 'ws'
+import type { CodexUsageWindow } from '../shared/codexUsage.js'
 import type { AnalysisPhase, AnalysisTaskRecord } from './analysisTypes.js'
 import type { AnalysisDatabase } from './database.js'
 import type { RealtimeHub } from './realtimeHub.js'
@@ -21,6 +22,7 @@ export interface Phase2AutoRunnerControl {
   getStatus(): Phase2AutoRunnerStatus
   setEnabled(enabled: boolean): Phase2AutoRunnerStatus
   wake(): void
+  enqueueWebInitial?(taskId: string): void
   cancelTask(taskId: string): Promise<AnalysisTaskRecord>
 }
 
@@ -35,6 +37,7 @@ interface RunnerOptions {
   requestTimeoutMs?: number
   turnTimeoutMs?: number
   retryDelaysMs?: number[]
+  webSplunkSession?: { workerKey: string; token?: string }
 }
 
 interface PendingRequest {
@@ -72,11 +75,11 @@ class AppServerRpcClient {
   private readonly recent: JsonObject[] = []
   private closedError?: Error
 
-  constructor(private readonly url: string, private readonly requestTimeoutMs: number) {}
+  constructor(private readonly url: string, private readonly requestTimeoutMs: number, private readonly workerKey?: string) {}
 
   async connect(): Promise<void> {
     if (this.socket) throw new Error('Codex App Server client is already connected.')
-    const socket = new WebSocket(this.url)
+    const socket = new WebSocket(this.url, this.workerKey ? { headers: { 'x-dashboard-worker': this.workerKey } } : {})
     this.socket = socket
     await new Promise<void>((resolve, reject) => {
       const timer = setTimeout(() => { socket.terminate(); reject(new Error('Codex App Server connection timed out.')) }, this.requestTimeoutMs)
@@ -157,6 +160,44 @@ class AppServerRpcClient {
   }
 }
 
+export function createCodexUsageReader(url: string): () => Promise<CodexUsageWindow[]> {
+  let cached: Promise<CodexUsageWindow[]> | undefined
+  let expiresAt = 0
+
+  async function read(): Promise<CodexUsageWindow[]> {
+    let client: AppServerRpcClient | undefined
+    try {
+      client = new AppServerRpcClient(localWebSocketUrl(url), 2_000)
+      await client.connect()
+      await client.initialize()
+      const result = await client.request('account/rateLimits/read', {})
+      const limits = objectValue(objectValue(result.rateLimitsByLimitId)?.codex) ?? objectValue(result.rateLimits)
+      return [limits?.primary, limits?.secondary].flatMap((value) => {
+        const window = objectValue(value)
+        const used = window?.usedPercent
+        if (typeof used !== 'number' || !Number.isFinite(used)) return []
+        const duration = window?.windowDurationMins
+        return [{
+          remainingPercent: Math.min(100, Math.max(0, 100 - Math.ceil(used))),
+          durationMinutes: typeof duration === 'number' && duration > 0 ? duration : undefined,
+        }]
+      })
+    } catch {
+      return []
+    } finally {
+      client?.close()
+    }
+  }
+
+  return () => {
+    if (!cached || Date.now() >= expiresAt) {
+      expiresAt = Date.now() + 30_000
+      cached = read()
+    }
+    return cached
+  }
+}
+
 export class Phase2AutoRunner implements Phase2AutoRunnerControl {
   private readonly owner = `phase-auto-${randomUUID()}`
   private readonly collectorUrl: string
@@ -166,6 +207,7 @@ export class Phase2AutoRunner implements Phase2AutoRunnerControl {
   private readonly turnTimeoutMs: number
   private readonly retryDelaysMs: number[]
   private readonly secrets: string[]
+  private readonly webInitialIds = new Set<string>()
   private timer?: NodeJS.Timeout
   private inFlight?: Promise<void>
   private stopped = true
@@ -239,11 +281,16 @@ export class Phase2AutoRunner implements Phase2AutoRunnerControl {
     return this.options.database.getTask(taskId)!
   }
 
+  enqueueWebInitial(taskId: string) {
+    this.webInitialIds.add(taskId)
+    this.wake()
+  }
+
   private async pump() {
     if (this.stopped || this.pumping || this.active) return
     this.pumping = true
     try {
-      const task = this.options.database.claimNextQueuedAutomaticPhaseTask(this.owner, this.leaseMs, this.retryDelaysMs.length + 1, this.status.enabled)
+      const task = this.options.database.claimNextQueuedAutomaticPhaseTask(this.owner, this.leaseMs, this.retryDelaysMs.length + 1, this.status.enabled, new Date(), [...this.webInitialIds])
       if (!task) {
         if (this.status.state !== 'retry_wait' && this.status.state !== 'error') this.publishStatus({ enabled: this.status.enabled, state: this.status.enabled ? 'idle' : 'disabled' })
         this.schedule(this.pollMs)
@@ -260,7 +307,7 @@ export class Phase2AutoRunner implements Phase2AutoRunnerControl {
     const attempt = task.dispatchAttempts
     const phaseLabel = `Phase ${task.phase}`
     this.publishStatus({ enabled: this.status.enabled, state: 'connecting', currentTaskId: task.id, currentPhase: task.phase, attempt })
-    const client = new AppServerRpcClient(this.collectorUrl, this.requestTimeoutMs)
+    const client = new AppServerRpcClient(this.collectorUrl, this.requestTimeoutMs, this.options.webSplunkSession?.workerKey)
     try {
       await client.connect()
       await client.initialize()
@@ -298,18 +345,20 @@ export class Phase2AutoRunner implements Phase2AutoRunnerControl {
         const delay = this.retryDelaysMs[attempt - 1]
         const nextRetryAt = delay === undefined ? undefined : new Date(Date.now() + delay).toISOString()
         this.options.database.recordAutoDispatchFailure(task.id, this.owner, message, nextRetryAt)
-        this.options.database.addEvent(task.id, { type: 'error', title: `${phaseLabel}自動実行の接続に失敗`, detail: `${message}${nextRetryAt ? `\n次回試行: ${nextRetryAt}` : '\n自動再試行上限に達しました。手動接続で実行できます。'}`, status: 'failed', method: 'auto-runner/dispatch' })
+        if (task.phase === 1 && !nextRetryAt) this.options.database.updateTask(task.id, { status: 'failed', error: message })
+        this.options.database.addEvent(task.id, { type: 'error', title: `${phaseLabel}自動実行の接続に失敗`, detail: nextRetryAt ? `${message}\n次回試行: ${nextRetryAt}` : message, status: 'failed', method: 'auto-runner/dispatch' })
         this.options.hub.publish({ type: 'task_changed', taskId: task.id })
         this.publishStatus({ enabled: this.status.enabled, state: nextRetryAt ? 'retry_wait' : 'error', currentTaskId: task.id, currentPhase: task.phase, attempt, lastError: message, nextRetryAt })
       }
     } finally {
       if (this.active?.taskId === task.id) this.active = undefined
+      if (this.options.database.getTask(task.id)?.status !== 'queued') this.webInitialIds.delete(task.id)
       client.close()
     }
   }
 
   private async interruptDetached(threadId: string, turnId: string) {
-    const client = new AppServerRpcClient(this.collectorUrl, this.requestTimeoutMs)
+    const client = new AppServerRpcClient(this.collectorUrl, this.requestTimeoutMs, this.options.webSplunkSession?.workerKey)
     try {
       await client.connect(); await client.initialize()
       await client.request('thread/resume', { threadId, excludeTurns: true })
@@ -338,6 +387,6 @@ export class Phase2AutoRunner implements Phase2AutoRunnerControl {
 
   private safeError(error: unknown, fallback: string): string {
     const raw = error instanceof Error ? error.message : fallback
-    return sanitizeForStorage(raw, this.secrets).slice(0, 4_000)
+    return sanitizeForStorage(raw, [...this.secrets, this.options.webSplunkSession?.token ?? '']).slice(0, 4_000)
   }
 }

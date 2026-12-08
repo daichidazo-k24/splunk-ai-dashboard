@@ -1,6 +1,8 @@
 export const dashboardPageIds = ['overview', 'tasks', 'analysis', 'history'] as const
 
 export type DashboardPageId = typeof dashboardPageIds[number]
+export const analysisViews = ['requirements', 'round', 'report'] as const
+export type AnalysisView = typeof analysisViews[number]
 
 export interface AnalysisLocation {
   page: DashboardPageId
@@ -8,6 +10,7 @@ export interface AnalysisLocation {
   candidateId?: string
   cycleId?: string
   roundNumber?: number
+  view?: AnalysisView
 }
 
 export interface AnalysisLocationPatch {
@@ -15,6 +18,7 @@ export interface AnalysisLocationPatch {
   candidateId?: string | null
   cycleId?: string | null
   roundNumber?: number | null
+  view?: AnalysisView | null
 }
 
 const routeKeys = {
@@ -22,6 +26,7 @@ const routeKeys = {
   candidateId: 'candidate',
   cycleId: 'cycle',
   roundNumber: 'round',
+  view: 'view',
 } as const
 
 function asUrl(value: string): URL {
@@ -37,12 +42,15 @@ export function readDashboardLocation(value: string): AnalysisLocation {
   const rootId = url.searchParams.get(routeKeys.rootId) || undefined
   const candidateId = url.searchParams.get(routeKeys.candidateId) || undefined
   const cycleId = url.searchParams.get(routeKeys.cycleId) || undefined
-  return { page, rootId, candidateId, cycleId, roundNumber }
+  const view = analysisViews.find((value) => value === url.searchParams.get(routeKeys.view))
+  return { page, rootId, candidateId, cycleId, roundNumber, ...(view ? { view } : {}) }
 }
 
-export function dashboardPageUrl(value: string, page: DashboardPageId): string {
+export function dashboardPageUrl(value: string, page: DashboardPageId, taskId?: string): string {
   const url = asUrl(value)
   url.searchParams.set('page', page)
+  if (page === 'tasks' && taskId) url.searchParams.set('task', taskId)
+  else url.searchParams.delete('task')
   if (page !== 'analysis') {
     Object.values(routeKeys).forEach((key) => url.searchParams.delete(key))
   }
@@ -52,6 +60,7 @@ export function dashboardPageUrl(value: string, page: DashboardPageId): string {
 export function analysisLocationUrl(value: string, patch: AnalysisLocationPatch): string {
   const url = asUrl(value)
   url.searchParams.set('page', 'analysis')
+  url.searchParams.delete('task')
   for (const [property, key] of Object.entries(routeKeys) as Array<[keyof AnalysisLocationPatch, string]>) {
     if (!(property in patch)) continue
     const next = patch[property]

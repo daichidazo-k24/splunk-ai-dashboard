@@ -215,12 +215,13 @@ export class AnalysisDatabase {
     if (this.storageBytes() + additionalBytes >= this.maxBytes) throw new Error('DATABASE_CAPACITY_EXCEEDED')
   }
 
-  createTask(input: CreateTaskInput): AnalysisTaskRecord {
-    this.assertCapacity(Buffer.byteLength(JSON.stringify(input)))
+  createTask(input: CreateTaskInput, queuedInitial?: { id: string; prompt: string; prohibitedOperations?: string }): AnalysisTaskRecord {
+    const restrictions = queuedInitial?.prohibitedOperations ? JSON.stringify({ prohibitedOperations: queuedInitial.prohibitedOperations }) : null
+    this.assertCapacity(Buffer.byteLength(JSON.stringify(input)) + Buffer.byteLength(queuedInitial?.prompt ?? '') + Buffer.byteLength(restrictions ?? ''))
     const now = new Date().toISOString()
-    const id = randomUUID()
-    this.db.prepare('INSERT INTO analysis_tasks (id,title,description,index_name,period,source,status,created_at,updated_at) VALUES (?,?,?,?,?,?,?, ?,?)')
-      .run(id, input.title, input.description ?? null, input.index, input.period, input.source, 'queued', now, now)
+    const id = queuedInitial?.id ?? randomUUID()
+    this.db.prepare('INSERT INTO analysis_tasks (id,title,description,index_name,period,source,status,created_at,updated_at,codex_prompt,inherited_selection_json) VALUES (?,?,?,?,?,?,?,?,?,?,?)')
+      .run(id, input.title, input.description ?? null, input.index, input.period, input.source, 'queued', now, now, queuedInitial?.prompt ?? null, restrictions)
     return this.getTask(id)!
   }
 
@@ -337,16 +338,19 @@ export class AnalysisDatabase {
     } catch (error) { this.db.exec('ROLLBACK'); throw error }
   }
 
-  claimNextQueuedAutomaticPhaseTask(owner: string, leaseMs: number, maxAttempts: number, autoPhase2Enabled: boolean, now = new Date()): AnalysisTaskRecord | undefined {
+  claimNextQueuedAutomaticPhaseTask(owner: string, leaseMs: number, maxAttempts: number, autoPhase2Enabled: boolean, now = new Date(), webInitialIds: readonly string[] = []): AnalysisTaskRecord | undefined {
     const nowText = now.toISOString()
     const leaseUntil = new Date(now.getTime() + leaseMs).toISOString()
     this.db.exec('BEGIN IMMEDIATE')
     try {
-      const active = this.db.prepare(`SELECT 1 found FROM analysis_tasks WHERE phase IN (2,3) AND (status IN ('running','cancelling') OR (status='queued' AND dispatch_owner IS NOT NULL AND dispatch_lease_until>?)) LIMIT 1`).get(nowText)
+      const initialIds = JSON.stringify(webInitialIds)
+      const active = this.db.prepare(`SELECT 1 found FROM analysis_tasks WHERE (phase IN (2,3) OR id IN (SELECT value FROM json_each(?)))
+        AND (status IN ('running','cancelling') OR (status='queued' AND dispatch_owner IS NOT NULL AND dispatch_lease_until>?)) LIMIT 1`).get(initialIds, nowText)
       if (active) { this.db.exec('COMMIT'); return undefined }
-      const row = this.db.prepare(`SELECT id FROM analysis_tasks WHERE status='queued' AND phase IN (2,3) AND codex_prompt IS NOT NULL AND thread_id IS NULL AND turn_id IS NULL
-        AND (phase=3 OR ?=1) AND dispatch_attempts<? AND (dispatch_next_attempt_at IS NULL OR dispatch_next_attempt_at<=?)
-        AND (dispatch_owner IS NULL OR dispatch_lease_until<=?) ORDER BY CASE phase WHEN 3 THEN 0 ELSE 1 END,created_at,id LIMIT 1`).get(autoPhase2Enabled ? 1 : 0, maxAttempts, nowText, nowText) as { id: string } | undefined
+      const row = this.db.prepare(`SELECT id FROM analysis_tasks WHERE status='queued' AND codex_prompt IS NOT NULL AND thread_id IS NULL AND turn_id IS NULL
+        AND (phase=3 OR (phase=2 AND ?=1) OR (phase=1 AND id IN (SELECT value FROM json_each(?))))
+        AND dispatch_attempts<? AND (dispatch_next_attempt_at IS NULL OR dispatch_next_attempt_at<=?)
+        AND (dispatch_owner IS NULL OR dispatch_lease_until<=?) ORDER BY CASE phase WHEN 3 THEN 0 ELSE 1 END,created_at,id LIMIT 1`).get(autoPhase2Enabled ? 1 : 0, initialIds, maxAttempts, nowText, nowText) as { id: string } | undefined
       if (!row) { this.db.exec('COMMIT'); return undefined }
       const changed = this.db.prepare(`UPDATE analysis_tasks SET dispatch_owner=?,dispatch_lease_until=?,dispatch_attempts=dispatch_attempts+1,dispatch_error=NULL,dispatch_mode='auto',updated_at=?
         WHERE id=? AND status='queued' AND (dispatch_owner IS NULL OR dispatch_lease_until<=?)`).run(owner, leaseUntil, nowText, row.id, nowText)
@@ -382,7 +386,7 @@ export class AnalysisDatabase {
   failRunningAutoPhaseTask(taskId: string, error: string): AnalysisTaskRecord | undefined {
     const now = new Date().toISOString()
     const changed = this.db.prepare(`UPDATE analysis_tasks SET status='failed',error=?,completed_at=COALESCE(completed_at,?),updated_at=?
-      WHERE id=? AND phase IN (2,3) AND dispatch_mode='auto' AND status IN ('running','cancelling')`).run(error.slice(0, 4_000), now, now, taskId)
+      WHERE id=? AND dispatch_mode='auto' AND status IN ('running','cancelling')`).run(error.slice(0, 4_000), now, now, taskId)
     if (changed.changes !== 1) return undefined
     const updated = this.getTask(taskId)
     if (updated?.taskKind === 'final_summary') this.db.prepare("UPDATE investigation_cycles SET status='closed',updated_at=? WHERE summary_task_id=? AND status='summarizing'").run(now, taskId)
@@ -407,7 +411,8 @@ export class AnalysisDatabase {
 
   attachCodexTurn(taskId: string, sessionId: string, threadId: string, turnId: string, startedAt?: string): AnalysisTaskRecord | undefined {
     const task = this.getTask(taskId)
-    if (!task || task.status !== 'queued' || task.phase === 1 || task.threadId || task.turnId) return undefined
+    if (!task || task.status !== 'queued' || task.threadId || task.turnId) return undefined
+    if (task.phase === 1 && (task.source !== 'dashboard' || task.dispatchMode !== 'auto' || !task.codexPrompt)) return undefined
     const now = new Date().toISOString()
     const changed = this.db.prepare(`UPDATE analysis_tasks SET session_id=?,thread_id=?,turn_id=?,status='running',started_at=?,updated_at=?,dispatch_mode=COALESCE(dispatch_mode,CASE WHEN dispatch_owner IS NULL THEN 'manual' ELSE 'auto' END),dispatch_owner=NULL,dispatch_lease_until=NULL,dispatch_next_attempt_at=NULL,dispatch_error=NULL WHERE id=? AND status='queued' AND thread_id IS NULL AND turn_id IS NULL`)
       .run(sessionId, threadId, turnId, startedAt ?? now, now, taskId)

@@ -2,6 +2,8 @@ import { randomUUID, timingSafeEqual } from 'node:crypto'
 import cors from 'cors'
 import express from 'express'
 import type { NextFunction, Request, Response } from 'express'
+import type { CodexUsageWindow } from '../shared/codexUsage.js'
+import { DEFAULT_WEB_ANALYSIS_PERIOD, isSplunkIndex } from '../shared/taskOptions.js'
 import { TASK_STATUSES } from './analysisTypes.js'
 import type { AnalysisTaskRecord } from './analysisTypes.js'
 import { parseCreateEvent, parseCreateResult, parseCreateTask, parsePhaseSelection, parseUpdateTask } from './analysisValidation.js'
@@ -11,10 +13,11 @@ import { sanitizeForStorage } from './sanitize.js'
 import type { RealtimeHub } from './realtimeHub.js'
 import type { CollectorStatus } from './codexAppServerCollector.js'
 import type { Phase2AutoRunnerControl } from './phase2AutoRunner.js'
-import { buildDetailRoundPrompt, buildSummaryPrompt, PHASE3_RESULT_CONTRACT } from './phaseWorkflow.js'
-import { buildMarkdownSummary } from './markdownReport.js'
+import { buildDetailRoundPrompt, buildInitialAnalysisPrompt, buildSummaryPrompt, PHASE3_RESULT_CONTRACT } from './phaseWorkflow.js'
+import { buildMarkdownSummary, buildMarkdownTask } from './markdownReport.js'
+import type { WebSplunkSession } from './webSplunkSession.js'
 
-interface AppOptions { database: AnalysisDatabase; writeToken?: string; liveEvents?: RealtimeHub; collectorStatus?: () => CollectorStatus; autoRunner?: Phase2AutoRunnerControl }
+interface AppOptions { database: AnalysisDatabase; writeToken?: string; liveEvents?: RealtimeHub; collectorStatus?: () => CollectorStatus; autoRunner?: Phase2AutoRunnerControl; readCodexUsage?: () => Promise<CodexUsageWindow[]>; webSplunkSession?: Pick<WebSplunkSession, 'authorize' | 'token'> }
 
 function tokenMatches(actual: string, expected: string): boolean {
   const actualBuffer = Buffer.from(actual)
@@ -22,9 +25,9 @@ function tokenMatches(actual: string, expected: string): boolean {
   return actualBuffer.length === expectedBuffer.length && timingSafeEqual(actualBuffer, expectedBuffer)
 }
 
-export function createApp({ database, writeToken, liveEvents, collectorStatus, autoRunner }: AppOptions) {
+export function createApp({ database, writeToken, liveEvents, collectorStatus, autoRunner, readCodexUsage, webSplunkSession }: AppOptions) {
   const app = express()
-  const storageSecrets = [writeToken, process.env.SPLUNK_MCP_TOKEN].filter((value): value is string => Boolean(value))
+  const storageSecrets = () => [writeToken, process.env.SPLUNK_MCP_TOKEN, webSplunkSession?.token].filter((value): value is string => Boolean(value))
   app.disable('x-powered-by')
   app.use(cors({
     origin(origin, callback) {
@@ -34,6 +37,13 @@ export function createApp({ database, writeToken, liveEvents, collectorStatus, a
     methods: ['GET', 'POST', 'PATCH'],
     allowedHeaders: ['Content-Type', 'Authorization'],
   }))
+  const parseInitialJson = express.json({ limit: '24kb' })
+  app.use('/api/initial-analysis', (request, response, next) => {
+    parseInitialJson(request, response, (error) => {
+      if (error) response.status(400).json({ error: '初期分析フォームの入力形式を確認してください。' })
+      else next()
+    })
+  })
   app.use(express.json({ limit: '768kb' }))
 
   function requireWriteAuth(request: Request, response: Response, next: NextFunction) {
@@ -84,6 +94,41 @@ export function createApp({ database, writeToken, liveEvents, collectorStatus, a
 
   app.get('/api/settings/phase2-auto-run', (_request, response) => response.json({ runner: autoRunner?.getStatus() ?? { enabled: false, state: 'disabled' } }))
 
+  app.get('/api/codex-usage', async (_request, response) => {
+    response.set('Cache-Control', 'no-store').json({ windows: await readCodexUsage?.() ?? [] })
+  })
+
+  app.post('/api/initial-analysis', (request, response) => {
+    response.set('Cache-Control', 'no-store')
+    const origin = request.get('Origin')
+    if (!['http://127.0.0.1:5173', 'http://localhost:5173'].includes(origin ?? '') || !request.is('application/json')) {
+      response.status(403).json({ error: 'ダッシュボードから操作してください。' }); return
+    }
+    if (!webSplunkSession || !autoRunner?.enqueueWebInitial) {
+      response.status(503).json({ error: 'Webからの初期分析が利用できません。' }); return
+    }
+    const { token, index, prohibitedOperations = '', objective } = request.body ?? {}
+    if (!isSplunkIndex(index) ||
+      typeof prohibitedOperations !== 'string' || prohibitedOperations.length > 2000 ||
+      typeof objective !== 'string' || !objective.trim() || objective.length > 2000 ||
+      (token !== undefined && (typeof token !== 'string' || token.length > 4096 || !/^[!-~]+$/.test(token)))) {
+      response.status(400).json({ error: '入力したトークン、対象インデックス、禁止操作、分析目的を確認してください。' }); return
+    }
+    try { webSplunkSession.authorize(token) }
+    catch (error) {
+      response.status(400).json({ error: error instanceof Error ? error.message : 'Splunk接続を準備できませんでした。' }); return
+    }
+    const id = randomUUID()
+    const input = sanitizeForStorage({ prohibitedOperations: prohibitedOperations.trim(), objective: objective.trim() }, storageSecrets())
+    const period = DEFAULT_WEB_ANALYSIS_PERIOD
+    const task = database.createTask({
+      index, period, source: 'dashboard', title: (input.objective.split(/\r?\n/, 1)[0] ?? '').slice(0, 200),
+    }, { id, prohibitedOperations: input.prohibitedOperations, prompt: buildInitialAnalysisPrompt({ ...input, taskId: id, index, period }) })
+    liveEvents?.publish({ type: 'task_changed', taskId: task.id })
+    autoRunner.enqueueWebInitial(task.id)
+    response.status(202).json({ id: task.id })
+  })
+
   app.patch('/api/settings/phase2-auto-run', (request, response) => {
     if (!autoRunner) { response.status(503).json({ error: 'Phase 2自動実行ワーカーが無効です。' }); return }
     const body = request.body as { enabled?: unknown }
@@ -113,7 +158,7 @@ export function createApp({ database, writeToken, liveEvents, collectorStatus, a
   app.post('/api/analysis-tasks', requireWriteAuth, (request, response) => {
     const parsed = parseCreateTask(request.body)
     if (!parsed.value) { response.status(400).json({ error: parsed.error }); return }
-    const task = database.createTask(sanitizeForStorage(parsed.value, storageSecrets))
+    const task = database.createTask(sanitizeForStorage(parsed.value, storageSecrets()))
     liveEvents?.publish({ type: 'task_changed', taskId: task.id })
     response.status(201).json({ task })
   })
@@ -142,7 +187,7 @@ export function createApp({ database, writeToken, liveEvents, collectorStatus, a
       const completion = database.validateTaskCompletion(id)
       if (!completion.valid) { response.status(409).json({ error: completion.error ?? 'タスクの完了条件を検証できません。' }); return }
     }
-    const task = database.updateTask(id, sanitizeForStorage(parsed.value, storageSecrets))
+    const task = database.updateTask(id, sanitizeForStorage(parsed.value, storageSecrets()))
     if (!task) { response.status(404).json({ error: 'タスクが見つかりません。' }); return }
     liveEvents?.publish({ type: 'task_changed', taskId: task.id })
     response.json({ task })
@@ -151,7 +196,7 @@ export function createApp({ database, writeToken, liveEvents, collectorStatus, a
   app.post('/api/analysis-tasks/:id/events', requireWriteAuth, (request, response) => {
     const parsed = parseCreateEvent(request.body)
     if (!parsed.value) { response.status(400).json({ error: parsed.error }); return }
-    const event = database.addEvent(taskId(request), sanitizeForStorage(parsed.value, storageSecrets))
+    const event = database.addEvent(taskId(request), sanitizeForStorage(parsed.value, storageSecrets()))
     if (!event) { response.status(404).json({ error: 'タスクが見つかりません。' }); return }
     liveEvents?.publish({ type: 'task_changed', taskId: event.taskId })
     response.status(201).json({ event })
@@ -173,7 +218,7 @@ export function createApp({ database, writeToken, liveEvents, collectorStatus, a
     const splPolicy = validateReadOnlySpl(parsed.value.spl, [task.index])
     if (!splPolicy.valid) { response.status(400).json({ error: splPolicy.error, command: splPolicy.command }); return }
     if (!database.hasCompletedMcpEvent(id, parsed.value.mcpTool)) { response.status(409).json({ error: '同じMCPツールのcompletedイベントを先に登録してください。' }); return }
-    const result = database.addResult(id, sanitizeForStorage(parsed.value, storageSecrets))
+    const result = database.addResult(id, sanitizeForStorage(parsed.value, storageSecrets()))
     if (!result) { response.status(404).json({ error: 'タスクが見つかりません。' }); return }
     liveEvents?.publish({ type: 'task_changed', taskId: id })
     response.status(201).json({ result })
@@ -189,7 +234,7 @@ export function createApp({ database, writeToken, liveEvents, collectorStatus, a
     const id = taskId(request)
     if (!database.getTask(id)) { response.status(404).json({ error: 'タスクが見つかりません。' }); return }
     const searches = database.listSplunkSearchExecutions(id).map((search) => {
-      const safe = sanitizeForStorage(search, storageSecrets)
+      const safe = sanitizeForStorage(search, storageSecrets())
       return { ...safe, masked: search.masked || safe.spl !== search.spl }
     })
     response.json({ searches })
@@ -206,7 +251,7 @@ export function createApp({ database, writeToken, liveEvents, collectorStatus, a
     const relatedFindings = database.listPhaseItems(id, { limit: 100, offset: 0 }).items
       .filter((item) => item.evidenceRefs.some((reference) => reference.resultId === resultId))
       .map((item) => ({ id: item.id, title: item.title, references: item.evidenceRefs.filter((reference) => reference.resultId === resultId) }))
-    response.json(sanitizeForStorage({ search, result, relatedFindings }, storageSecrets))
+    response.json(sanitizeForStorage({ search, result, relatedFindings }, storageSecrets()))
   })
 
   app.get('/api/analysis-tasks/:id/phase-items', (request, response) => {
@@ -297,14 +342,21 @@ export function createApp({ database, writeToken, liveEvents, collectorStatus, a
 
   app.get('/api/analysis-tasks/:id/report.md', (request, response) => {
     const task = database.getTask(taskId(request))
-    if (!task || task.phase !== 3 || !task.snapshotId) { response.status(409).json({ error: '固定スナップショットを持つ総評タスクだけをMarkdownとしてダウンロードできます。' }); return }
-    const snapshot = database.getSummarySnapshot(task.snapshotId)
-    if (!snapshot || snapshot.rootTaskId !== task.rootTaskId) { response.status(409).json({ error: '総評の固定スナップショットを検証できません。' }); return }
-    const markdown = buildMarkdownSummary(task, snapshot)
-    const filename = `splunk-analysis-summary-${task.id.slice(0, 8)}.md`
+    if (!task) { response.status(404).json({ error: 'タスクが見つかりません。' }); return }
+    const snapshot = task.phase === 3 && task.snapshotId ? database.getSummarySnapshot(task.snapshotId) : undefined
+    if (task.phase === 3 && (!snapshot || snapshot.rootTaskId !== task.rootTaskId)) { response.status(409).json({ error: '総評の固定スナップショットを検証できません。' }); return }
+    const secrets = storageSecrets()
+    const markdown = snapshot ? buildMarkdownSummary(task, snapshot) : buildMarkdownTask(sanitizeForStorage({
+      task,
+      findings: database.listPhaseItems(task.id, { limit: Math.max(1, task.phaseItemCount), offset: 0 }).items,
+      searches: database.listSplunkSearchExecutions(task.id),
+      results: database.listResults(task.id),
+    }, secrets))
+    const filename = `splunk-analysis-${snapshot ? 'summary' : 'task'}-${task.id.slice(0, 8)}.md`
     response.setHeader('Content-Type', 'text/markdown; charset=utf-8')
     response.setHeader('Content-Disposition', `attachment; filename="${filename}"`)
-    response.send(markdown)
+    response.setHeader('Cache-Control', 'no-store')
+    response.send(sanitizeForStorage(markdown, secrets))
   })
 
   app.post('/api/investigation-cycles/:id/rounds', (request, response) => {
@@ -329,7 +381,7 @@ export function createApp({ database, writeToken, liveEvents, collectorStatus, a
     if (suggestionIds.some((id) => !availableSuggestions.has(id))) { response.status(400).json({ error: '選択した調査候補は直前Roundの候補一覧にありません。' }); return }
     const selectedSuggestions = suggestionIds.map((id) => availableSuggestions.get(id)!)
     const directionParts = [...selectedSuggestions.map((suggestion) => `${suggestion.title}: ${suggestion.purpose}`), ...(freeDirection ? [freeDirection] : [])]
-    const direction = sanitizeForStorage(directionParts.join('\n').slice(0, 4_000), storageSecrets)
+    const direction = sanitizeForStorage(directionParts.join('\n').slice(0, 4_000), storageSecrets())
     const purpose = direction.split('\n')[0]?.slice(0, 4_000) || 'ユーザー指定の追加調査'
     const prompt = buildDetailRoundPrompt({ root, candidate, cycle, taskId: taskIdValue, roundNumber, direction, selectedSuggestionIds: suggestionIds, previous })
     try {

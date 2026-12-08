@@ -231,6 +231,12 @@ test('candidate cycles support repeated rounds, hold/resume, explicit summary, d
     database.setFinalAnswer(attached.id, JSON.stringify({ dashboardPhaseResult: attachedOutput }))
     database.updateTask(attached.id, { status: 'completed' })
     assert.equal(database.listRounds(cycleId).length, 1)
+    const roundReportResponse = await fetch(`${base}/api/analysis-tasks/${attached.id}/report.md`)
+    assert.equal(roundReportResponse.status, 200)
+    const roundReport = await roundReportResponse.text()
+    assert.match(roundReport, /Phase 2 \/ Round 1/)
+    assert.match(roundReport, /stats count by src_ip/)
+    assert.match(roundReport, /stats count by dest_ip/)
     const checkpointResponse = await fetch(`${base}/api/investigation-cycles/${cycleId}/rounds/1/summary`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ confirm: true }) })
     assert.equal(checkpointResponse.status, 201)
     const checkpointBody = await checkpointResponse.json() as {

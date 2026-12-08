@@ -59,6 +59,16 @@ test('authenticated management API persists tasks, events, and results across re
     const completed = await fetch(`${base}/api/analysis-tasks/${id}`, { method: 'PATCH', headers: write, body: JSON.stringify({ status: 'completed' }) })
     assert.equal(completed.status, 200)
 
+    const reportResponse = await fetch(`${base}/api/analysis-tasks/${id}/report.md`)
+    assert.equal(reportResponse.status, 200)
+    assert.match(reportResponse.headers.get('content-disposition') ?? '', /attachment; filename="splunk-analysis-task-.*\.md"/)
+    const report = await reportResponse.text()
+    assert.match(report, /APIテスト総評/)
+    assert.match(report, /候補A/)
+    assert.match(report, /index=example \| stats count/)
+    assert.match(report, /"count": "3"/)
+    assert.equal(report.includes('secret-value') || report.includes(token), false)
+
     const events = await (await fetch(`${base}/api/analysis-tasks/${id}/events`)).json() as { events: unknown[] }
     const results = await (await fetch(`${base}/api/analysis-tasks/${id}/results`)).json() as { results: Array<{ spl: string }> }
     assert.equal(events.events.length, 1)

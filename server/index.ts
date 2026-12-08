@@ -3,8 +3,9 @@ import { fileURLToPath } from 'node:url'
 import { createApp } from './app.js'
 import { AnalysisDatabase } from './database.js'
 import { CodexAppServerCollector } from './codexAppServerCollector.js'
-import { Phase2AutoRunner } from './phase2AutoRunner.js'
+import { createCodexUsageReader, Phase2AutoRunner } from './phase2AutoRunner.js'
 import { RealtimeHub } from './realtimeHub.js'
+import { WebSplunkSession } from './webSplunkSession.js'
 
 const API_HOST = '127.0.0.1'
 const requestedPort = Number(process.env.API_PORT ?? 3001)
@@ -15,12 +16,15 @@ const requestedMaxBytes = Number(process.env.DASHBOARD_DB_MAX_BYTES ?? 100 * 102
 const database = new AnalysisDatabase(databasePath, { maxBytes: Number.isFinite(requestedMaxBytes) && requestedMaxBytes > 0 ? requestedMaxBytes : undefined })
 const liveEvents = new RealtimeHub()
 const collectorEnabled = process.env.CODEX_COLLECTOR_ENABLED !== 'false'
+const webSplunkSession = collectorEnabled ? new WebSplunkSession() : undefined
+const appServerUrl = process.env.CODEX_APP_SERVER_URL ?? 'ws://127.0.0.1:4501'
 const collector = collectorEnabled ? new CodexAppServerCollector({
   database,
   hub: liveEvents,
-  targetUrl: process.env.CODEX_APP_SERVER_URL ?? 'ws://127.0.0.1:4501',
+  targetUrl: appServerUrl,
   listenHost: '127.0.0.1',
   listenPort: Number(process.env.CODEX_COLLECTOR_PORT ?? 4500),
+  webSplunkSession,
 }) : undefined
 const phase2AutoRunner = collector ? new Phase2AutoRunner({
   database,
@@ -28,8 +32,17 @@ const phase2AutoRunner = collector ? new Phase2AutoRunner({
   collectorUrl: `ws://127.0.0.1:${Number(process.env.CODEX_COLLECTOR_PORT ?? 4500)}`,
   projectRoot,
   enabledByDefault: process.env.PHASE2_AUTO_RUN_ENABLED !== 'false',
+  webSplunkSession,
 }) : undefined
-const app = createApp({ database, writeToken: process.env.DASHBOARD_WRITE_TOKEN, liveEvents, collectorStatus: () => collector?.getStatus() ?? { enabled: false, state: 'disabled', clients: 0 }, autoRunner: phase2AutoRunner })
+const app = createApp({
+  database,
+  writeToken: process.env.DASHBOARD_WRITE_TOKEN,
+  liveEvents,
+  collectorStatus: () => collector?.getStatus() ?? { enabled: false, state: 'disabled', clients: 0 },
+  autoRunner: phase2AutoRunner,
+  readCodexUsage: collector ? createCodexUsageReader(appServerUrl) : undefined,
+  webSplunkSession,
+})
 
 const server = app.listen(API_PORT, API_HOST, () => {
   console.log(`Splunk AI Dashboard API: http://${API_HOST}:${API_PORT}`)
@@ -46,6 +59,7 @@ async function shutdown() {
   clearInterval(heartbeat)
   await phase2AutoRunner?.close()
   await collector?.close()
+  webSplunkSession?.clear()
   server.close(() => { database.close(); process.exit(0) })
 }
 process.on('SIGINT', () => { void shutdown() })

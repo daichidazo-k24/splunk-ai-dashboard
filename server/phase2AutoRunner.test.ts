@@ -10,10 +10,44 @@ import type { PhaseOutput } from './analysisTypes.js'
 import { createApp } from './app.js'
 import { CodexAppServerCollector } from './codexAppServerCollector.js'
 import { AnalysisDatabase } from './database.js'
-import { Phase2AutoRunner } from './phase2AutoRunner.js'
+import { createCodexUsageReader, Phase2AutoRunner } from './phase2AutoRunner.js'
 import { RealtimeHub } from './realtimeHub.js'
+import { WebSplunkSession } from './webSplunkSession.js'
 
 type JsonObject = Record<string, unknown>
+
+test('Codex usage reports remaining percentages for the Codex bucket and caches the request', async () => {
+  const appServer = new WebSocketServer({ host: '127.0.0.1', port: 0 })
+  try {
+    await new Promise<void>((resolve, reject) => {
+      appServer.once('listening', resolve)
+      appServer.once('error', reject)
+    })
+    let usageRequests = 0
+    appServer.on('connection', (socket) => socket.on('message', (raw) => {
+      const message = JSON.parse(raw.toString()) as { id?: number; method: string }
+      if (message.method === 'initialize') socket.send(JSON.stringify({ id: message.id, result: {} }))
+      if (message.method === 'account/rateLimits/read') {
+        usageRequests++
+        socket.send(JSON.stringify({
+          id: message.id,
+          result: {
+            rateLimitsByLimitId: { codex: { primary: { usedPercent: 34.2, windowDurationMins: 300 }, secondary: { usedPercent: 100, windowDurationMins: 10_080 } } },
+          },
+        }))
+      }
+    }))
+    const address = appServer.address() as AddressInfo
+    const readUsage = createCodexUsageReader(`ws://127.0.0.1:${address.port}`)
+    const expected = [{ remainingPercent: 65, durationMinutes: 300 }, { remainingPercent: 0, durationMinutes: 10_080 }]
+    assert.deepEqual(await Promise.all([readUsage(), readUsage()]), [expected, expected])
+    assert.equal(usageRequests, 1)
+    assert.deepEqual(await createCodexUsageReader('http://127.0.0.1')(), [])
+  } finally {
+    for (const socket of appServer.clients) socket.terminate()
+    await new Promise<void>((resolve) => { appServer.close(() => resolve()) })
+  }
+})
 
 function phase1Output(): PhaseOutput {
   return {
@@ -184,6 +218,67 @@ async function startCollector(database: AnalysisDatabase, hub: RealtimeHub, targ
   const status = await waitFor(() => collector.getStatus(), (value) => value.state === 'listening')
   return { collector, url: status.listenUrl! }
 }
+
+test('the web form queues Phase 1 and authenticates the isolated worker without saving the credential', async () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'web-phase1-'))
+  const database = new AnalysisDatabase(path.join(directory, 'test.sqlite'))
+  const hub = new RealtimeHub()
+  const executable = path.join(directory, 'fake-codex.cjs')
+  fs.writeFileSync(executable, [
+    "const { createInterface } = require('node:readline')",
+    "const send = message => process.stdout.write(JSON.stringify(message) + '\\n')",
+    "const token = process.env.SPLUNK_MCP_TOKEN",
+    "if (!token) process.exit(1)",
+    "createInterface({ input: process.stdin }).on('line', line => {",
+    "  const request = JSON.parse(line)",
+    "  if (request.method === 'initialize') send({ id: request.id, result: {} })",
+    "  if (request.method === 'thread/start') send({ id: request.id, result: { thread: { id: 'web-thread' } } })",
+    "  if (request.method !== 'turn/start') return",
+    "  const prompt = request.params.input[0].text",
+    "  if (prompt.includes(token) || !prompt.includes('ユーザーが指定した禁止操作:') || !prompt.includes('監視端末を検索しない') || !prompt.includes('認証失敗を確認')) process.exit(1)",
+    "  const threadId = 'web-thread', turnId = 'web-turn'",
+    "  send({ id: request.id, result: { turn: { id: turnId } } })",
+    "  send({ method: 'item/completed', params: { threadId, turnId, item: { id: 'query', type: 'mcpToolCall', server: 'splunk', tool: 'splunk_run_query', status: 'completed', arguments: { query: 'index=example | stats count', row_limit: 10 }, result: { structuredContent: [{ testValue: token }] } } } })",
+    "  const result = { dashboardPhaseResult: { phase: 1, summary: 'Web initial result', facts: [], inferences: [], unverified: [], items: [] } }",
+    "  send({ method: 'item/completed', params: { threadId, turnId, item: { id: 'answer', type: 'agentMessage', phase: 'final_answer', text: JSON.stringify(result) } } })",
+    "  send({ method: 'turn/completed', params: { threadId, turn: { id: turnId, status: 'completed' } } })",
+    "})",
+  ].join('\n'))
+  const webSplunkSession = new WebSplunkSession(() => [process.execPath, executable])
+  const collector = new CodexAppServerCollector({ database, hub, targetUrl: 'ws://127.0.0.1:1', listenHost: '127.0.0.1', listenPort: 0, webSplunkSession })
+  collector.start()
+  const { listenUrl } = await waitFor(() => collector.getStatus(), (value) => value.state === 'listening')
+  const runner = new Phase2AutoRunner({ database, hub, collectorUrl: listenUrl!, projectRoot: process.cwd(), pollMs: 10, retryDelaysMs: [], requestTimeoutMs: 1500, webSplunkSession })
+  const server = createApp({ database, autoRunner: runner, webSplunkSession }).listen(0, '127.0.0.1')
+  await new Promise<void>((resolve) => server.once('listening', resolve))
+  const url = 'http://127.0.0.1:' + (server.address() as AddressInfo).port + '/api/initial-analysis'
+  try {
+    runner.start()
+    const token = randomUUID()
+    const body = JSON.stringify({ index: 'example', period: '過去7日間', prohibitedOperations: '監視端末を検索しない ' + token, objective: '認証失敗を確認', token })
+    const denied = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body })
+    assert.equal(denied.status, 403)
+    assert.equal(webSplunkSession.token, undefined)
+
+    const response = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json', Origin: 'http://127.0.0.1:5173' }, body })
+    assert.equal(response.status, 202)
+    const { id } = await response.json() as { id: string }
+    const task = await waitFor(() => database.getTask(id), (value) => value?.status === 'completed' || value?.status === 'failed')
+    assert.equal(task?.status, 'completed', task?.error)
+    assert.equal(task?.phaseSummary, 'Web initial result')
+    assert.equal(task?.period, '過去24時間')
+    assert.deepEqual(task?.inheritedSelection, { prohibitedOperations: '監視端末を検索しない [REDACTED]' })
+    assert.equal(task?.resultCount, 1)
+    assert(!JSON.stringify({ task, events: database.listEvents(id), results: database.listResults(id) }).includes(token))
+    assert(JSON.stringify(database.listResults(id)).includes('[REDACTED]'))
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()))
+    await runner.close()
+    await collector.close()
+    database.close()
+    fs.rmSync(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
+  }
+})
 
 test('queued Phase 2 is picked up after startup and completes through the collector', async () => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'phase2-auto-complete-'))

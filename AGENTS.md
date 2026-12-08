@@ -14,7 +14,7 @@ When a user asks for Splunk analysis in this repository:
 
 For Splunk analysis turns in this repository:
 
-1. A normal PowerShell request is Phase 1. A prompt containing `[dashboard-phase-task:<uuid>]` is a queued Phase 2 or Phase 3 task; preserve its requested phase, index, period, and validated selectors.
+1. A normal PowerShell request is Phase 1. A prompt containing `[dashboard-phase-task:<uuid>]` is a queued dashboard task. Preserve its requested phase, index, period, and validated selectors.
 2. For Phase 1 and Phase 2, run at least one successful `splunk_run_query` before giving a phase result. Do not claim or encode completion if the MCP result did not complete. Phase 3 is the exception: use only its fixed summary snapshot and do not run a new Splunk search merely to satisfy completion.
 3. End the final answer with one fenced JSON object named `dashboardPhaseResult`. Use the requested phase number and separate `facts`, `inferences`, and `unverified` arrays.
 4. Each Phase 1 and Phase 2 item must include a selector made only of `conditions`: `field`, `operator`, and optional `value`. Never place raw SPL in a selector. Allowed operators are `eq`, `neq`, `contains`, `prefix`, `exists`, `gt`, `gte`, `lt`, and `lte`.
@@ -28,4 +28,4 @@ For Splunk analysis turns in this repository:
 11. Keep `row_limit` at or below 1000, scope large BOTS searches with confirmed time/IP/sourcetype/URI conditions, and do not generalize a sample result to the full dataset.
 12. For queued Phase 2, read the localhost context API before searching; it does not replace a successful Splunk MCP result. For queued Phase 3, read the fixed snapshot API and produce the summary without a new search. Report desired follow-up searches as unverified or recommended work.
 
-See `docs/codex-app-server-collector.md` and `docs/splunk-readonly-security.md`. The dashboard is read-only; do not add UI actions that launch or cancel Codex or query Splunk.
+See `docs/codex-app-server-collector.md` and `docs/splunk-readonly-security.md`. The dashboard may enqueue Phase 1 using the user's analysis inputs. Only the local worker starts the restricted Codex analysis and uses Splunk through the read-only MCP. The Phase 1 form does not expose shell or SPL execution. Its MCP token is used only in memory and in the worker's process environment.
