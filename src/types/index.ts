@@ -219,6 +219,7 @@ export interface AnalysisTask {
   cycleId?: string
   roundNumber?: number
   snapshotId?: string
+  summaryReferences?: { roundTaskIds: string[] }
   inheritedSelection?: unknown
   phaseSummary?: string
   phaseFacts?: string[]

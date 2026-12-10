@@ -416,7 +416,7 @@ export class CodexAppServerCollector {
   private bridge(client: WebSocket, workerKey?: string | string[]) {
     const project = typeof workerKey === 'string' ? this.options.resolveProjectWorker?.(workerKey) : undefined
     const session = project?.session ?? this.options.webSplunkSession
-    const workerToken = session?.token
+    const workerToken = session?.tokenForWorker(workerKey) ?? session?.token
     const normalizer = new CodexEventNormalizer(project?.database ?? this.options.database, project?.hub ?? this.options.hub, workerToken)
     const child = session?.openWorker(workerKey)
     if (child) {

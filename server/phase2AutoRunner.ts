@@ -21,6 +21,7 @@ export interface Phase2AutoRunnerStatus {
 export interface Phase2AutoRunnerControl {
   getStatus(): Phase2AutoRunnerStatus
   setEnabled(enabled: boolean): Phase2AutoRunnerStatus
+  checkSplunkConnection(workerKey: string): Promise<void>
   wake(): void
   enqueueWebInitial?(taskId: string): void
   cancelTask(taskId: string): Promise<AnalysisTaskRecord>
@@ -39,6 +40,7 @@ interface RunnerOptions {
   retryDelaysMs?: number[]
   webSplunkSession?: { workerKey: string; token?: string }
   requireWebCredentials?: boolean
+  failExhaustedPhase2?: boolean
 }
 
 interface PendingRequest {
@@ -68,6 +70,19 @@ function localWebSocketUrl(raw: string): string {
   return url.toString()
 }
 
+class SplunkConnectionError extends Error {}
+
+function splunkConnectionError(detail: string): SplunkConnectionError {
+  if (/\b(?:401|unauthorized|invalid token|authentication required|reauthentication)\b/i.test(detail)) return new SplunkConnectionError('Splunk MCPの認証に失敗しました。接続先で有効なトークンを確認してください。')
+  if (/\b(?:403|forbidden)\b/i.test(detail)) return new SplunkConnectionError('Splunk MCPが接続を拒否しました。トークンに付与された権限を確認してください。')
+  if (/certificate|self.signed|CERT_|\bTLS\b/i.test(detail)) return new SplunkConnectionError('Splunk MCPのTLS接続に失敗しました。接続先の証明書設定を確認してください。')
+  if (/econnrefused|enotfound|eai_again|network is unreachable/i.test(detail)) return new SplunkConnectionError('Splunk MCPの接続先に到達できません。サーバーと接続先の設定を確認してください。')
+  if (/timed out|timeout/i.test(detail)) return new SplunkConnectionError('Splunk MCPの接続または検索ツールの取得がタイムアウトしました。')
+  if (/ENOENT|(?:executable|program) not found|could not start process/i.test(detail)) return new SplunkConnectionError('Splunk MCPの起動コマンドを実行できません。CodexのMCP設定と実行ファイルを確認してください。')
+  if (/channel closed|transport closed|connection closed|unexpected eof|broken pipe/i.test(detail)) return new SplunkConnectionError('検索ツールが公開される前にSplunk MCPとの接続が切れました。接続先とトークンを確認してください。')
+  return new SplunkConnectionError('Splunk MCPへの接続または検索ツール一覧の取得に失敗しました。')
+}
+
 class AppServerRpcClient {
   private socket?: WebSocket
   private nextId = 1
@@ -95,6 +110,32 @@ class AppServerRpcClient {
   async initialize(): Promise<void> {
     await this.request('initialize', { clientInfo: { name: 'splunk_ai_dashboard', title: 'Splunk AI Dashboard', version: '1.0.0' } })
     this.notify('initialized', {})
+  }
+
+  async startThread(cwd: string, ephemeral: boolean): Promise<string> {
+    const result = await this.request('thread/start', { cwd, approvalPolicy: 'never', sandbox: 'read-only', ephemeral })
+    const threadId = stringValue(objectValue(result.thread)?.id)
+    if (!threadId) throw new Error('thread/start response did not include a thread id.')
+    return threadId
+  }
+
+  async waitForSplunkSearch(threadId: string): Promise<void> {
+    // Inspect the catalog on the analysis thread so its MCP connection has time to initialize.
+    const result = await this.request('mcpServerStatus/list', { threadId, serverName: 'splunk', detail: 'toolsAndAuthOnly' }, 60_000)
+      .catch((error: unknown) => { throw splunkConnectionError(error instanceof Error ? error.message : '') })
+    const server = (Array.isArray(result.data) ? result.data : []).map(objectValue).find((entry) => entry?.name === 'splunk')
+    if (!server) throw new SplunkConnectionError('CodexのスレッドでSplunk MCPを確認できません。')
+    if (server.runtimeStatus === 'authenticationRequired') throw splunkConnectionError('authentication required')
+    if (server.runtimeStatus === 'failed' || server.toolsError) {
+      const startupFailure = this.recent.findLast((event) => {
+        const params = objectValue(event.params)
+        return event.method === 'mcpServer/startupStatus/updated' && params?.name === 'splunk' && params.status === 'failed' && (!params.threadId || params.threadId === threadId)
+      })
+      const startup = objectValue(startupFailure?.params)
+      throw splunkConnectionError([startup?.failureReason, startup?.error, server.toolsError].filter((entry) => typeof entry === 'string').join('\n'))
+    }
+    if (server.runtimeStatus && server.runtimeStatus !== 'connected') throw new SplunkConnectionError('Splunk MCPの接続準備が完了していません。')
+    if (!objectValue(objectValue(server.tools)?.splunk_run_query)) throw new SplunkConnectionError('Splunk MCPでsplunk_run_queryを利用できません。Splunk MCPの設定とツールの公開状況を確認してください。')
   }
 
   request(method: string, params: JsonObject, timeoutMs = this.requestTimeoutMs): Promise<JsonObject> {
@@ -213,6 +254,7 @@ export class Phase2AutoRunner implements Phase2AutoRunnerControl {
   private inFlight?: Promise<void>
   private stopped = true
   private pumping = false
+  private checkingSplunk?: { taskId: string; client: AppServerRpcClient }
   private active?: { taskId: string; threadId: string; turnId: string; client: AppServerRpcClient }
   private status: Phase2AutoRunnerStatus
 
@@ -229,6 +271,19 @@ export class Phase2AutoRunner implements Phase2AutoRunnerControl {
   }
 
   getStatus(): Phase2AutoRunnerStatus { return { ...this.status } }
+
+  async checkSplunkConnection(workerKey: string): Promise<void> {
+    const client = new AppServerRpcClient(this.collectorUrl, this.requestTimeoutMs, workerKey)
+    try {
+      await client.connect()
+      await client.initialize()
+      const threadId = await client.startThread(this.options.projectRoot, true)
+      await client.waitForSplunkSearch(threadId)
+    } catch (error) {
+      if (error instanceof SplunkConnectionError) throw error
+      throw new Error('Splunk MCPの接続確認に使うCodex App Serverを起動できませんでした。', { cause: error })
+    } finally { client.close() }
+  }
 
   start() {
     if (!this.stopped) return
@@ -260,7 +315,7 @@ export class Phase2AutoRunner implements Phase2AutoRunnerControl {
     if (active) {
       try { await active.client.request('turn/interrupt', { threadId: active.threadId, turnId: active.turnId }, 5_000) } catch { /* Shutdown continues even if App Server is already unavailable. */ }
       active.client.close()
-    }
+    } else this.checkingSplunk?.client.close()
     try { await this.inFlight } catch { /* The runner status and task event already contain the failure. */ }
   }
 
@@ -270,6 +325,7 @@ export class Phase2AutoRunner implements Phase2AutoRunnerControl {
     if (task.status === 'queued') {
       const cancelled = this.options.database.cancelQueuedPhase2Task(taskId)
       if (!cancelled) throw new Error('queuedタスクのキャンセルに失敗しました。')
+      if (this.checkingSplunk?.taskId === taskId) this.checkingSplunk.client.close()
       this.options.database.addEvent(taskId, { type: 'auto_runner', title: 'Phase 2自動実行をキャンセル', detail: 'queued状態のためCodex turn開始前にキャンセルしました。', status: 'completed', method: 'auto-runner/cancel' })
       this.options.hub.publish({ type: 'task_changed', taskId }); this.wake()
       return this.options.database.getTask(taskId)!
@@ -314,9 +370,13 @@ export class Phase2AutoRunner implements Phase2AutoRunnerControl {
     try {
       await client.connect()
       await client.initialize()
-      const threadResult = await client.request('thread/start', { cwd: this.options.projectRoot, approvalPolicy: 'never', sandbox: 'read-only', ephemeral: false })
-      const threadId = stringValue(objectValue(threadResult.thread)?.id)
-      if (!threadId) throw new Error('thread/start response did not include a thread id.')
+      const threadId = await client.startThread(this.options.projectRoot, false)
+      if (workerToken && task.phase !== 3) {
+        this.checkingSplunk = { taskId: task.id, client }
+        await client.waitForSplunkSearch(threadId)
+        this.checkingSplunk = undefined
+      }
+      if (this.options.database.getTask(task.id)?.status !== 'queued') return
       const turnResult = await client.request('turn/start', { threadId, input: [{ type: 'text', text: task.codexPrompt }], cwd: this.options.projectRoot, approvalPolicy: 'never', turnTrigger: `splunk_ai_dashboard_auto_phase${task.phase}` })
       const turnId = stringValue(objectValue(turnResult.turn)?.id)
       if (!turnId) throw new Error('turn/start response did not include a turn id.')
@@ -347,13 +407,14 @@ export class Phase2AutoRunner implements Phase2AutoRunnerControl {
       } else if (current?.status === 'queued') {
         const delay = this.retryDelaysMs[attempt - 1]
         const nextRetryAt = delay === undefined ? undefined : new Date(Date.now() + delay).toISOString()
-        this.options.database.recordAutoDispatchFailure(task.id, this.owner, message, nextRetryAt)
-        if (task.phase === 1 && !nextRetryAt) this.options.database.updateTask(task.id, { status: 'failed', error: message })
+        const terminal = !nextRetryAt && (task.phase === 1 || (task.phase === 2 && this.options.failExhaustedPhase2 === true))
+        this.options.database.recordAutoDispatchFailure(task.id, this.owner, message, nextRetryAt, terminal)
         this.options.database.addEvent(task.id, { type: 'error', title: `${phaseLabel}自動実行の接続に失敗`, detail: nextRetryAt ? `${message}\n次回試行: ${nextRetryAt}` : message, status: 'failed', method: 'auto-runner/dispatch' })
         this.options.hub.publish({ type: 'task_changed', taskId: task.id })
         this.publishStatus({ enabled: this.status.enabled, state: nextRetryAt ? 'retry_wait' : 'error', currentTaskId: task.id, currentPhase: task.phase, attempt, lastError: message, nextRetryAt })
       }
     } finally {
+      this.checkingSplunk = undefined
       if (this.active?.taskId === task.id) this.active = undefined
       if (this.options.database.getTask(task.id)?.status !== 'queued') this.webInitialIds.delete(task.id)
       client.close()

@@ -146,6 +146,8 @@ class FakeAppServer {
   readonly server = new WebSocketServer({ host: '127.0.0.1', port: 0 })
   readonly turnStarts: JsonObject[] = []
   readonly interrupts: JsonObject[] = []
+  splunkSearchAvailable = true
+  splunkStartupError?: string
   private sequence = 0
 
   constructor(private readonly autoComplete: boolean, private readonly outputForTurn: (params: JsonObject) => PhaseOutput = () => phase2Output()) {
@@ -176,6 +178,13 @@ class FakeAppServer {
     if (method === 'thread/start') {
       const threadId = `thread-${++this.sequence}`
       socket.send(JSON.stringify({ id, result: { thread: { id: threadId, sessionId: `session-${this.sequence}`, createdAt: Date.now() / 1_000 } } }))
+      return
+    }
+    if (method === 'mcpServerStatus/list') {
+      const tools = this.splunkSearchAvailable ? { splunk_run_query: { name: 'splunk_run_query' } } : {}
+      if (this.splunkStartupError) socket.send(JSON.stringify({ method: 'mcpServer/startupStatus/updated', params: { name: 'splunk', threadId: params?.threadId, status: 'failed', error: this.splunkStartupError } }))
+      const runtimeStatus = this.splunkStartupError ? 'failed' : 'connected'
+      socket.send(JSON.stringify({ id, result: { data: [{ name: 'splunk', runtimeStatus, tools }] } }))
       return
     }
     if (method === 'turn/start') {
@@ -219,7 +228,7 @@ async function startCollector(database: AnalysisDatabase, hub: RealtimeHub, targ
   return { collector, url: status.listenUrl! }
 }
 
-test('the web form runs Phase 1 for a custom index without saving the credential', async () => {
+async function checkWebInitialAnalysis(transport: 'stdio' | 'streamable_http') {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'web-phase1-'))
   const database = new AnalysisDatabase(path.join(directory, 'test.sqlite'))
   const hub = new RealtimeHub()
@@ -227,13 +236,30 @@ test('the web form runs Phase 1 for a custom index without saving the credential
   fs.writeFileSync(executable, [
     "const { createInterface } = require('node:readline')",
     "const send = message => process.stdout.write(JSON.stringify(message) + '\\n')",
+    `const transport = ${JSON.stringify(transport)}`,
+    "const args = process.argv.slice(2)",
+    "if (args.join(' ') === 'mcp get splunk --json') {",
+    "  send({ transport: { type: transport } })",
+    "  return",
+    "}",
+    "const hasBearerOverride = args.some(arg => arg.startsWith('mcp_servers.splunk.bearer_token_env_var='))",
+    "if (hasBearerOverride !== (transport === 'streamable_http')) process.exit(1)",
     "const token = process.env.SPLUNK_MCP_TOKEN",
     "if (!token) process.exit(1)",
+    "let searchReady = false",
     "createInterface({ input: process.stdin }).on('line', line => {",
     "  const request = JSON.parse(line)",
     "  if (request.method === 'initialize') send({ id: request.id, result: {} })",
     "  if (request.method === 'thread/start') send({ id: request.id, result: { thread: { id: 'web-thread' } } })",
+    "  if (request.method === 'mcpServerStatus/list') {",
+    "    if (request.params.threadId !== 'web-thread' || request.params.serverName !== 'splunk' || request.params.detail !== 'toolsAndAuthOnly') process.exit(1)",
+    "    setTimeout(() => {",
+    "      searchReady = true",
+    "      send({ id: request.id, result: { data: [{ name: 'splunk', runtimeStatus: 'connected', tools: { splunk_run_query: { name: 'splunk_run_query' } } }] } })",
+    "    }, 60)",
+    "  }",
     "  if (request.method !== 'turn/start') return",
+    "  if (!searchReady) process.exit(1)",
     "  const prompt = request.params.input[0].text",
     "  if (prompt.includes(token) || !prompt.includes('固定対象 index=botsv1c') || !prompt.includes('ユーザーが指定した禁止操作:') || !prompt.includes('監視端末を検索しない') || !prompt.includes('認証失敗を確認')) process.exit(1)",
     "  const threadId = 'web-thread', turnId = 'web-turn'",
@@ -249,7 +275,7 @@ test('the web form runs Phase 1 for a custom index without saving the credential
   collector.start()
   const { listenUrl } = await waitFor(() => collector.getStatus(), (value) => value.state === 'listening')
   const runner = new Phase2AutoRunner({ database, hub, collectorUrl: listenUrl!, projectRoot: process.cwd(), pollMs: 10, retryDelaysMs: [], requestTimeoutMs: 1500, webSplunkSession })
-  const server = createApp({ database, autoRunner: runner, webSplunkSession }).listen(0, '127.0.0.1')
+  const server = createApp({ database, autoRunner: runner, webSplunkSession, projectApiUrl: 'http://127.0.0.1:3001/api/projects/test/data' }).listen(0, '127.0.0.1')
   await new Promise<void>((resolve) => server.once('listening', resolve))
   const url = 'http://127.0.0.1:' + (server.address() as AddressInfo).port + '/api/initial-analysis'
   try {
@@ -261,6 +287,10 @@ test('the web form runs Phase 1 for a custom index without saving the credential
     const denied = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body })
     assert.equal(denied.status, 403)
     assert.equal(webSplunkSession.token, undefined)
+    const checked = await fetch(new URL('project-token', url), { method: 'POST', headers, body: JSON.stringify({ token }) })
+    assert.equal(checked.status, 200)
+    assert.deepEqual(await checked.json(), { tokenReady: true })
+    assert.equal(database.listTasks({ limit: 10, offset: 0 }).total, 0)
     for (const index of ['index=bots*', 'botsv1c OR index=example', 'botsv1c | stats count']) {
       const invalid = await fetch(url, { method: 'POST', headers, body: JSON.stringify({ ...input, index }) })
       assert.equal(invalid.status, 400)
@@ -285,7 +315,10 @@ test('the web form runs Phase 1 for a custom index without saving the credential
     database.close()
     fs.rmSync(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
   }
-})
+}
+
+test('the web form runs Phase 1 over stdio without saving the credential', () => checkWebInitialAnalysis('stdio'))
+test('the web form runs Phase 1 over HTTP using the worker credential', () => checkWebInitialAnalysis('streamable_http'))
 
 test('queued Phase 2 is picked up after startup and completes through the collector', async () => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'phase2-auto-complete-'))
@@ -443,7 +476,7 @@ test('two workers do not start the same Phase 2 and a running turn remains cance
   }
 })
 
-test('connection failures are recorded and retries stop at the configured limit', async () => {
+async function checkExhaustedPhase2(failExhaustedPhase2: boolean) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'phase2-auto-retry-'))
   const database = new AnalysisDatabase(path.join(directory, 'test.sqlite'))
   const hub = new RealtimeHub()
@@ -451,17 +484,60 @@ test('connection failures are recorded and retries stop at the configured limit'
   const unavailableUrl = await fake.url()
   await fake.close()
   const task = createQueuedPhase2(database)
-  const runner = new Phase2AutoRunner({ database, hub, collectorUrl: unavailableUrl, projectRoot: process.cwd(), pollMs: 5, retryDelaysMs: [10, 15], requestTimeoutMs: 100, turnTimeoutMs: 500 })
+  const runner = new Phase2AutoRunner({ database, hub, collectorUrl: unavailableUrl, projectRoot: process.cwd(), pollMs: 5, retryDelaysMs: [10, 15], requestTimeoutMs: 100, turnTimeoutMs: 500, failExhaustedPhase2 })
   try {
     runner.start()
     const exhausted = await waitFor(() => database.getTask(task.id), (value) => value?.dispatchAttempts === 3 && Boolean(value.dispatchError), 3_000)
-    assert.equal(exhausted?.status, 'queued')
+    assert.equal(exhausted?.status, failExhaustedPhase2 ? 'failed' : 'queued')
     assert.equal(exhausted?.dispatchNextAttemptAt, undefined)
+    assert.equal(exhausted?.error, failExhaustedPhase2 ? exhausted.dispatchError : undefined)
+    assert.equal(exhausted?.startedAt, undefined)
     assert.equal(runner.getStatus().state, 'error')
     assert.equal(database.listEvents(task.id).filter((event) => event.method === 'auto-runner/dispatch').length, 3)
+    if (!failExhaustedPhase2) {
+      database.recordInterruptedProjectTasks()
+      const reopenedTask = database.getTask(task.id)
+      assert.equal(reopenedTask?.status, 'failed')
+      assert.equal(reopenedTask?.error, exhausted.dispatchError)
+    }
   } finally {
     await runner.close(); database.close()
     try { fs.rmSync(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }) } catch { /* SQLite may retain WAL briefly on Windows. */ }
+  }
+}
+
+test('exhausted shared Phase 2 stays queued for manual execution', () => checkExhaustedPhase2(false))
+test('exhausted project Phase 2 records a retryable failure before any turn starts', () => checkExhaustedPhase2(true))
+
+test('a Web Phase 2 round fails before starting a turn if Splunk search is missing', async () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'phase2-mcp-readiness-'))
+  const database = new AnalysisDatabase(path.join(directory, 'test.sqlite'))
+  const hub = new RealtimeHub()
+  const task = createQueuedPhase2(database)
+  const fake = new FakeAppServer(false)
+  fake.splunkSearchAvailable = false
+  const { collector, url } = await startCollector(database, hub, await fake.url())
+  const runner = new Phase2AutoRunner({
+    database, hub, collectorUrl: url, projectRoot: process.cwd(), pollMs: 10, retryDelaysMs: [], requestTimeoutMs: 500,
+    webSplunkSession: { workerKey: randomUUID(), token: randomUUID() }, requireWebCredentials: true, failExhaustedPhase2: true,
+  })
+  try {
+    fake.splunkStartupError = `HTTP 401 Unauthorized (${randomUUID()})`
+    const startupError = fake.splunkStartupError
+    await assert.rejects(runner.checkSplunkConnection(randomUUID()), (error: Error) => {
+      assert.match(error.message, /認証に失敗/)
+      assert.equal(error.message.includes(startupError), false)
+      return true
+    })
+    fake.splunkStartupError = undefined
+    runner.start()
+    const failed = await waitFor(() => database.getTask(task.id), (value) => value?.status === 'failed')
+    assert.match(failed?.error ?? '', /splunk_run_query/)
+    assert.equal(failed?.startedAt, undefined)
+    assert.equal(fake.turnStarts.length, 0)
+  } finally {
+    await runner.close(); await collector.close(); await fake.close(); database.close()
+    fs.rmSync(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
   }
 })
 

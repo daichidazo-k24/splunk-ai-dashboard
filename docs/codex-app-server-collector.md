@@ -45,7 +45,13 @@ Phase 1とトラブルシューティングの手動接続は別PowerShellで`np
 - `CODEX_COLLECTOR_ENABLED=false`: 自動収集の無効化
 - `PHASE2_AUTO_RUN_ENABLED=false`: Phase 2自動実行の初期値をOFFにする
 
-自動ワーカーはSQLiteのleaseを使い、Phase 3を優先してeligibleタスクを1件ずつ取得します。Phase 2は自動実行設定がONの場合だけ、明示開始済みPhase 3は設定にかかわらず対象です。状態は`queued → running → completed / failed`（Phase 2のキャンセル要求中は`cancelling`）で、接続前の失敗は1秒、5秒、15秒後に最大3回再接続します。再試行上限後もタスクはqueuedに残り、理由をイベントと`dispatch_error`へ保存します。ON/OFF、試行回数、次回試行時刻は再起動後もSQLiteから復元されます。
+自動ワーカーはSQLiteのleaseを使い、Phase 3を優先して対象タスクを1件ずつ取得します。Phase 2は自動実行設定がONの場合だけ、明示開始済みPhase 3は設定にかかわらず対象です。状態は`queued → running → completed / failed`（Phase 2のキャンセル要求中は`cancelling`）で、接続前の失敗は1秒、5秒、15秒後に最大3回再接続します。WebプロジェクトのPhase 2は上限に達すると`failed`になり、ラウンド画面またはHistoryから再実行できます。共通DBのPhase 2とPhase 3は手動実行用に`queued`に残ります。接続失敗の理由はイベントと`dispatch_error`へ保存します。
+
+Webでトークンを設定すると、ワーカーはCodexのSplunk MCP設定から接続方式を確認します。HTTP方式は`SPLUNK_MCP_TOKEN`をBearer認証に使用します。標準入出力方式でこの環境変数を使う場合は、Splunk MCP側の`env_vars`に`SPLUNK_MCP_TOKEN`を指定します。
+
+WebワーカーはPhase 1・2の`turn/start`前に、対象スレッドの`mcpServerStatus/list`でSplunk MCPの準備完了と`splunk_run_query`の公開を確認します。接続やツール一覧の取得に失敗した場合は、分析ターンを開始せずに接続失敗として記録します。
+
+既存プロジェクトのTask画面でトークンを設定または更新すると、一時スレッドで接続と`splunk_run_query`の公開を確認します。確認に失敗した場合は、それまでの接続設定を保持します。
 
 `dashboardPhaseResult`、完了済み`Splunk/splunk_run_query`イベント、読み取り専用SPL、保存済みMCP結果の検証がすべて成功するまで、turnが成功してもタスクをcompletedにしません。
 

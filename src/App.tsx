@@ -118,7 +118,7 @@ function App() {
       </div>}
       {project && activePage === 'tasks' && <TasksPage key={project.id} project={project} tasks={data.tasks} cycles={data.cycles} usage={usage} onOpenAnalysis={openAnalysis} onOpenCycle={openCycle} onHistory={() => navigate('history')} onBack={goBack} onGoHome={goHome} />}
       {project && activePage === 'analysis' && <AnalysisPage key={project.id} data={data} usage={usage} onReturnToTasks={(id) => navigate('tasks', id)} onGoHome={goHome} />}
-      {project && activePage === 'history' && <HistoryPage key={project.id} projectName={project.name} tasks={data.tasks} onOpenCycle={openCycle} onTasks={(id) => navigate('tasks', id)} onGoHome={goHome} />}
+      {project && activePage === 'history' && <HistoryPage key={project.id} projectName={project.name} tasks={data.tasks} cycles={data.cycles} onOpenCycle={openCycle} onTasks={(id) => navigate('tasks', id)} onGoHome={goHome} />}
     </Layout>
   )
 }

@@ -15,7 +15,7 @@
     "build:client": "tsc -b && vite build",
     "build:server": "tsc -p tsconfig.server.json",
     "lint": "eslint .",
-    "test": "npm run build:server && node --test server-dist/server/analysisApi.test.js server-dist/server/splunkReadOnlyPolicy.test.js server-dist/server/codexAppServerCollector.test.js server-dist/server/phaseWorkflow.test.js server-dist/server/phase2AutoRunner.test.js server-dist/server/phase2RetrySearch.test.js server-dist/server/analysisRoute.test.js server-dist/server/evidencePresentation.test.js",
+    "test": "npm run build:server && node --test server-dist/server/analysisApi.test.js server-dist/server/splunkReadOnlyPolicy.test.js server-dist/server/codexAppServerCollector.test.js server-dist/server/phaseWorkflow.test.js server-dist/server/phase2AutoRunner.test.js server-dist/server/phase2RetrySearch.test.js server-dist/server/analysisRoute.test.js server-dist/server/evidencePresentation.test.js server-dist/server/historyGraph.test.js",
     "dashboard": "node scripts/dashboard-cli.mjs",
     "codex:app-server": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/start-codex-app-server.ps1",
     "codex:connect": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/codex-splunk-readonly.ps1",

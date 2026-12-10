@@ -40,7 +40,7 @@ const collector: CodexAppServerCollector | undefined = collectorEnabled ? new Co
   webSplunkSession,
   resolveProjectWorker: (key) => {
     for (const project of projects.values()) {
-      if (project.session?.workerKey === key) return { database: project.database, hub: project.hub, session: project.session }
+      if (project.session?.ownsWorker(key)) return { database: project.database, hub: project.hub, session: project.session }
     }
     return undefined
   },
@@ -75,7 +75,7 @@ function projectRuntime(file: string, session = collector ? new WebSplunkSession
   }
   const hub = new RealtimeHub()
   const runner = collector ? new Phase2AutoRunner({
-    database: projectDatabase, hub, collectorUrl, projectRoot, webSplunkSession: session, requireWebCredentials: true, enabledByDefault: true,
+    database: projectDatabase, hub, collectorUrl, projectRoot, webSplunkSession: session, requireWebCredentials: true, failExhaustedPhase2: true, enabledByDefault: true,
   }) : undefined
   const options = {
     database: projectDatabase, liveEvents: hub, webSplunkSession: session, autoRunner: runner, writeToken, readCodexUsage,
@@ -102,6 +102,7 @@ app.post('/api/projects/:action', parseProjectJson, async (request, response) =>
     if (choosingFolder) { response.status(409).json({ error: '開いているフォルダー選択を先に完了してください。' }); return }
     choosingFolder = true
     try {
+      mkdirSync(projectDataDirectory, { recursive: true })
       const folder = await chooseProjectFolder(projectDataDirectory)
       if (!folder) { response.json({ project: null }); return }
       const file = validateProjectDatabase(realpathSync(folder), [databasePath, defaultDatabasePath])
@@ -129,13 +130,13 @@ app.post('/api/projects/:action', parseProjectJson, async (request, response) =>
   if (!collector) { response.status(503).json({ error: 'Webからの初期分析が利用できません。' }); return }
   try {
     const session = new WebSplunkSession()
-    session.authorize(input.token)
+    await session.authorize(input.token)
     mkdirSync(projectDataDirectory, { recursive: true })
     const directory = path.join(realpathSync(projectDataDirectory), name)
     mkdirSync(directory)
     const project = projectRuntime(path.join(directory, projectDatabaseName), session)
     try {
-      registerInitialAnalysis(project.options, input)
+      await registerInitialAnalysis(project.options, input)
       const info = project.info()
       projects.set(info.id, project)
       project.runner?.start()

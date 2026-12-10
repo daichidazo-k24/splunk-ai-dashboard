@@ -199,10 +199,10 @@ function RoundResult({ round, task, busy, onRetry }: {
       <div className="result-disclosure-body space-y-4">
         <div>
           <h2 className="section-title">Round {round.roundNumber} の結果</h2>
-          {round.direction && round.direction !== round.purpose && <p className="mt-2 whitespace-pre-wrap break-words text-sm text-[var(--text-muted)]"><span className="mr-2 font-medium">ユーザー指定の方向性</span>{round.direction}</p>}
+          {round.direction && (round.direction !== round.purpose || (round.roundNumber === 1 && task?.description === round.direction)) && <p className="mt-2 whitespace-pre-wrap break-words text-sm text-[var(--text-muted)]"><span className="mr-2 font-medium">ユーザー指定の方向性</span>{round.direction}</p>}
         </div>
         {task?.status === 'failed' && <section className="rounded-lg border border-rose-300/40 bg-rose-400/10 p-4">
-          <h3 className="text-sm font-semibold text-rose-200">失敗理由</h3>
+          <h3 className="text-sm font-semibold text-rose-200">{task.dispatchError ? 'ラウンドの起動に失敗' : '失敗理由'}</h3>
           <p className="mt-2 whitespace-pre-wrap break-words text-sm leading-6 text-rose-100">{task.error ?? task.dispatchError ?? '失敗理由は記録されていません。'}</p>
           <button type="button" disabled={busy} onClick={() => onRetry(task.id)} className="secondary-button mt-3 disabled:opacity-40"><RotateCcw size={16} />このラウンドを再実行</button>
         </section>}
@@ -397,10 +397,10 @@ export function PhaseWorkflow({ tasks, cycles, usage, onReturnToTasks, onGoHome 
     try { await action(); setMessage(success) } catch (error) { setMessage(error instanceof Error ? error.message : '操作に失敗しました。') } finally { setBusy(false) }
   }
 
-  async function startDetail() {
+  async function startDetail(direction: string) {
     if (!root || !candidate) return
     await runAction(async () => {
-      const result = await advanceAnalysisPhase(root.id, [candidate.id])
+      const result = await advanceAnalysisPhase(root.id, [candidate.id], direction)
       const createdCycle = result.cycles.find((cycle) => cycle.candidateId === candidate.id)
       if (createdCycle) navigate({ rootId: root.id, candidateId: candidate.id, cycleId: createdCycle.id, roundNumber: null, view: 'round' })
     }, 'Round 1 の詳細分析を登録しました。')
@@ -460,7 +460,10 @@ export function PhaseWorkflow({ tasks, cycles, usage, onReturnToTasks, onGoHome 
     {message && <p role="status" className="panel p-4 text-sm">{message}</p>}
 
     {view !== 'report' && candidateCycles.length > 1 && <div className="flex flex-wrap gap-2">
-      {candidateCycles.map((cycle, index) => <button type="button" key={cycle.id} onClick={() => navigate({ cycleId: cycle.id, roundNumber: null, view: 'round' })} aria-pressed={selectedCycle?.id === cycle.id} className={selectedCycle?.id === cycle.id ? 'primary-button' : 'secondary-button'}>{cycle.parentCycleId ? `分岐 ${candidateCycles.length - index}` : '最初の分析'} · {cycleStatusLabels[cycle.status]}</button>)}
+      {candidateCycles.map((cycle, index) => {
+        const launchFailed = cycle.status === 'active' && tasks.some((task) => task.cycleId === cycle.id && task.roundNumber === cycle.currentRound && !task.retryTargetTaskId && task.status === 'failed' && task.dispatchError)
+        return <button type="button" key={cycle.id} onClick={() => navigate({ cycleId: cycle.id, roundNumber: null, view: 'round' })} aria-pressed={selectedCycle?.id === cycle.id} className={selectedCycle?.id === cycle.id ? 'primary-button' : 'secondary-button'}>{cycle.parentCycleId ? `分岐 ${candidateCycles.length - index}` : '最初の分析'} · {launchFailed ? '起動失敗' : cycleStatusLabels[cycle.status]}</button>
+      })}
     </div>}
 
     {view === 'requirements' && (selectedCycle
@@ -468,7 +471,13 @@ export function PhaseWorkflow({ tasks, cycles, usage, onReturnToTasks, onGoHome 
           await createNextRound(selectedCycle.id, input)
           navigate({ cycleId: selectedCycle.id, roundNumber: null, view: 'round' })
         }, '追加分析をキューに登録しました。')} onHold={() => void runAction(() => decideInvestigationCycle(selectedCycle.id, 'hold'), 'この候補の調査を保留しました。')} />
-      : <div className="requirements-layout">
+      : <form key={candidate.id} className="requirements-layout" onSubmit={(event) => {
+          event.preventDefault()
+          if (!busy && canStartDetail) {
+            const direction = String(new FormData(event.currentTarget).get('direction') ?? '').trim()
+            void startDetail(direction)
+          }
+        }}>
           <div className="min-w-0 space-y-3">
             <section className="input-card">
               <h2 className="input-card-title">要件 <span className="text-sm font-medium">Round 1</span></h2>
@@ -478,15 +487,19 @@ export function PhaseWorkflow({ tasks, cycles, usage, onReturnToTasks, onGoHome 
                   <div><dt className="font-semibold">送信元 / 宛先</dt><dd className="mt-1 break-words">{candidateData?.sourceIps.join(', ') || '未取得'} / {candidateData?.destinationIps.join(', ') || '未取得'}</dd></div>
                   <div><dt className="font-semibold">検出時間帯</dt><dd className="mt-1 break-words">{candidateData?.startTime ?? '未取得'} ～ {candidateData?.endTime ?? '未取得'}</dd></div>
                 </dl>
+                <label className="mt-5 block space-y-2 border-t border-black/20 pt-4">
+                  <span className="field-label">重点的に分析してほしいこと <span className="font-normal">（任意）</span></span>
+                  <textarea name="direction" maxLength={4000} rows={5} className="input-field" placeholder="例：短時間にアクセスが集中したURIと、その直後の通信の関連を確認する" />
+                </label>
               </div>
             </section>
             <details className="result-disclosure"><summary>初期分析の根拠 SPL</summary><div className="result-disclosure-body"><FindingEvidence finding={candidate} task={root} /></div></details>
           </div>
           <AnalysisTarget candidate={candidate} status={cycleStatusLabels[currentStatus]}>
-            <button type="button" disabled={busy || !canStartDetail} onClick={() => void startDetail()} className="framed-button requirement-action" aria-label="詳細分析を開始">{busy ? '登録中…' : 'Go!!'}</button>
+            <button type="submit" disabled={busy || !canStartDetail} className="framed-button requirement-action" aria-label="詳細分析を開始">{busy ? '登録中…' : 'Go!!'}</button>
             {!canStartDetail && <p className="text-sm text-amber-100">{!candidate.selector ? '検証済みの検索条件がありません。' : '初期分析が完了すると開始できます。'}</p>}
           </AnalysisTarget>
-        </div>
+        </form>
     )}
 
     {view === 'round' && (selectedRound

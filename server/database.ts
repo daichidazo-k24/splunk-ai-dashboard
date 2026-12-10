@@ -23,6 +23,10 @@ interface SnapshotRow { id: string; root_task_id: string; cycle_ids_json: string
 function optional(value: string | null): string | undefined { return value ?? undefined }
 function jsonValue<T>(value: string | null, fallback: T): T { if (!value) return fallback; try { return JSON.parse(value) as T } catch { return fallback } }
 function objectValue(value: unknown): Record<string, unknown> | undefined { return value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : undefined }
+function roundDirection(task: AnalysisTaskRecord, round: NonNullable<PhaseOutput['round']>): string {
+  const saved = task.roundNumber === 1 ? objectValue(task.inheritedSelection)?.direction : undefined
+  return typeof saved === 'string' ? saved : round.direction ?? round.purpose
+}
 function taskFromRow(row: TaskRow): AnalysisTaskRecord { return { id: row.id, title: row.title, description: optional(row.description), index: row.index_name, period: row.period, source: row.source, status: row.status, error: optional(row.error), createdAt: row.created_at, updatedAt: row.updated_at, startedAt: optional(row.started_at), completedAt: optional(row.completed_at), sessionId: optional(row.session_id), threadId: optional(row.thread_id), turnId: optional(row.turn_id), finalAnswer: optional(row.final_answer), phase: ([1, 2, 3].includes(row.phase) ? row.phase : 1) as AnalysisPhase, taskKind: row.task_kind ?? (row.phase === 2 ? 'detail_round' : row.phase === 3 ? 'final_summary' : 'initial'), parentTaskId: optional(row.parent_task_id), rootTaskId: optional(row.root_task_id), cycleId: optional(row.cycle_id), roundNumber: row.round_number ?? undefined, snapshotId: optional(row.snapshot_id), summaryReferences: jsonValue(row.summary_references_json, undefined), inheritedSelection: jsonValue(row.inherited_selection_json, undefined), phaseSummary: optional(row.phase_summary), phaseFacts: jsonValue<string[]>(row.phase_facts_json, []), phaseInferences: jsonValue<string[]>(row.phase_inferences_json, []), phaseUnverified: jsonValue<string[]>(row.phase_unverified_json, []), codexPrompt: optional(row.codex_prompt), dispatchMode: row.dispatch_mode === 'auto' || row.dispatch_mode === 'manual' ? row.dispatch_mode : undefined, dispatchAttempts: row.dispatch_attempts ?? 0, dispatchNextAttemptAt: optional(row.dispatch_next_attempt_at), dispatchError: optional(row.dispatch_error), retryOfTaskId: optional(row.retry_of_task_id), retryRootTaskId: optional(row.retry_root_task_id), retryTargetTaskId: optional(row.retry_target_task_id), retryAttempt: row.retry_attempt ?? 0, retryCount: row.retry_count ?? 0, eventCount: row.event_count, resultCount: row.result_count, phaseItemCount: row.phase_item_count, lastMcpTool: optional(row.last_mcp_tool), lastSpl: optional(row.last_spl) } }
 function eventFromRow(row: EventRow): AnalysisEventRecord { return { id: row.id, taskId: row.task_id, type: row.type, title: row.title, detail: row.detail, mcpServer: optional(row.mcp_server), mcpTool: optional(row.mcp_tool), status: optional(row.status), metadata: row.metadata_json ? JSON.parse(row.metadata_json) : undefined, externalEventId: optional(row.external_event_id), turnId: optional(row.turn_id), itemId: optional(row.item_id), method: optional(row.method), createdAt: row.created_at } }
 function resultFromRow(row: ResultRow): AnalysisResultRecord { return { id: row.id, taskId: row.task_id, mcpTool: row.mcp_tool, spl: row.spl, earliestTime: optional(row.earliest_time), latestTime: optional(row.latest_time), result: JSON.parse(row.result_json), evidence: row.evidence, summary: optional(row.summary), sourceItemId: optional(row.source_item_id), createdAt: row.created_at } }
@@ -256,13 +260,16 @@ export class AnalysisDatabase {
 
   recordInterruptedProjectTasks() {
     const now = new Date().toISOString()
+    const interruption = 'アプリ終了時に分析が中断されました。詳細分析はHistoryから手動で再実行できます。'
     this.db.exec('BEGIN IMMEDIATE')
     try {
       this.db.prepare(`UPDATE investigation_cycles SET status='closed',updated_at=? WHERE status='summarizing'
         AND summary_task_id IN (SELECT id FROM analysis_tasks WHERE source='dashboard' AND status IN ('queued','running','cancelling'))`).run(now)
-      this.db.prepare(`UPDATE analysis_tasks SET status='failed',error=?,completed_at=?,updated_at=?,dispatch_owner=NULL,
+      this.db.prepare(`UPDATE analysis_tasks SET status='failed',
+        error=CASE WHEN status='queued' AND dispatch_next_attempt_at IS NULL THEN COALESCE(dispatch_error,?) ELSE ? END,
+        completed_at=?,updated_at=?,dispatch_owner=NULL,
         dispatch_lease_until=NULL,dispatch_next_attempt_at=NULL WHERE source='dashboard' AND status IN ('queued','running','cancelling')`)
-        .run('アプリ終了時に分析が中断されました。詳細分析はHistoryから手動で再実行できます。', now, now)
+        .run(interruption, interruption, now, now)
       this.db.exec('COMMIT')
     } catch (error) { this.db.exec('ROLLBACK'); throw error }
   }
@@ -436,10 +443,13 @@ export class AnalysisDatabase {
     return this.claimNextQueuedAutomaticPhaseTask(owner, leaseMs, maxAttempts, true, now)
   }
 
-  recordAutoDispatchFailure(taskId: string, owner: string, error: string, nextAttemptAt?: string): AnalysisTaskRecord | undefined {
+  recordAutoDispatchFailure(taskId: string, owner: string, error: string, nextAttemptAt?: string, terminal = false): AnalysisTaskRecord | undefined {
     const now = new Date().toISOString()
-    this.db.prepare(`UPDATE analysis_tasks SET dispatch_owner=NULL,dispatch_lease_until=NULL,dispatch_error=?,dispatch_next_attempt_at=?,updated_at=?
-      WHERE id=? AND status='queued' AND dispatch_owner=?`).run(error.slice(0, 4_000), nextAttemptAt ?? null, now, taskId, owner)
+    const message = error.slice(0, 4_000)
+    this.db.prepare(`UPDATE analysis_tasks SET dispatch_owner=NULL,dispatch_lease_until=NULL,dispatch_error=?,dispatch_next_attempt_at=?,updated_at=?,
+      status=COALESCE(?,status),error=COALESCE(?,error),completed_at=COALESCE(?,completed_at)
+      WHERE id=? AND status='queued' AND dispatch_owner=?`)
+      .run(message, nextAttemptAt ?? null, now, terminal ? 'failed' : null, terminal ? message : null, terminal ? now : null, taskId, owner)
     return this.getTask(taskId)
   }
 
@@ -820,7 +830,7 @@ export class AnalysisDatabase {
     const storedRound = task.cycleId ? this.listRounds(task.cycleId).find((round) => round.taskId === task.id) : undefined
     if (!storedRound || !output.round) return false
     const comparableRound = { purpose: storedRound.purpose, direction: storedRound.direction, newFindings: storedRound.newFindings, findings: storedRound.findings, hypotheses: storedRound.hypotheses, contradictions: storedRound.contradictions, resolvedQuestions: storedRound.resolvedQuestions, unresolved: storedRound.unresolved, recommendedNext: storedRound.recommendedNext, suggestions: storedRound.suggestions }
-    const incomingRound = { purpose: output.round.purpose, direction: output.round.direction ?? output.round.purpose, newFindings: output.round.newFindings ?? output.round.findings, findings: output.round.findings, hypotheses: output.round.hypotheses, contradictions: output.round.contradictions, resolvedQuestions: output.round.resolvedQuestions ?? [], unresolved: output.round.unresolved, recommendedNext: output.round.recommendedNext, suggestions: output.round.suggestions ?? [] }
+    const incomingRound = { purpose: output.round.purpose, direction: roundDirection(task, output.round), newFindings: output.round.newFindings ?? output.round.findings, findings: output.round.findings, hypotheses: output.round.hypotheses, contradictions: output.round.contradictions, resolvedQuestions: output.round.resolvedQuestions ?? [], unresolved: output.round.unresolved, recommendedNext: output.round.recommendedNext, suggestions: output.round.suggestions ?? [] }
     return stableJson(comparableRound) === stableJson(incomingRound)
   }
 
@@ -869,7 +879,7 @@ export class AnalysisDatabase {
         .run(output.summary, JSON.stringify(output.facts), JSON.stringify(output.inferences), JSON.stringify(output.unverified), output.summaryReferences ? JSON.stringify(output.summaryReferences) : null, now, taskId)
       if (task.phase === 2 && task.cycleId && task.roundNumber && output.round) {
         this.db.prepare(`UPDATE analysis_rounds SET purpose=?,direction=?,new_findings_json=?,findings_json=?,hypotheses_json=?,contradictions_json=?,resolved_questions_json=?,unresolved_json=?,recommended_next_json=?,suggestions_json=? WHERE task_id=?`)
-          .run(output.round.purpose, output.round.direction ?? output.round.purpose, JSON.stringify(output.round.newFindings ?? output.round.findings), JSON.stringify(output.round.findings), JSON.stringify(output.round.hypotheses), JSON.stringify(output.round.contradictions), JSON.stringify(output.round.resolvedQuestions ?? []), JSON.stringify(output.round.unresolved), JSON.stringify(output.round.recommendedNext), JSON.stringify(output.round.suggestions ?? []), taskId)
+          .run(output.round.purpose, roundDirection(task, output.round), JSON.stringify(output.round.newFindings ?? output.round.findings), JSON.stringify(output.round.findings), JSON.stringify(output.round.hypotheses), JSON.stringify(output.round.contradictions), JSON.stringify(output.round.resolvedQuestions ?? []), JSON.stringify(output.round.unresolved), JSON.stringify(output.round.recommendedNext), JSON.stringify(output.round.suggestions ?? []), taskId)
       }
       this.db.exec('COMMIT')
       return true
@@ -938,7 +948,7 @@ export class AnalysisDatabase {
     return Boolean(this.db.prepare("SELECT 1 found FROM analysis_tasks WHERE cycle_id=? AND status IN ('queued','running','cancelling') LIMIT 1").get(cycleId))
   }
 
-  createCycleWithRound(input: { cycleId: string; candidateId: string; rootTaskId: string; task: CreatePhaseChildInput; purpose: string }): { cycle: InvestigationCycleRecord; task: AnalysisTaskRecord; created: boolean } {
+  createCycleWithRound(input: { cycleId: string; candidateId: string; rootTaskId: string; task: CreatePhaseChildInput; purpose: string; direction?: string }): { cycle: InvestigationCycleRecord; task: AnalysisTaskRecord; created: boolean } {
     const existing = this.db.prepare('SELECT * FROM investigation_cycles WHERE root_task_id=? AND candidate_id=? ORDER BY selected_at,id LIMIT 1').get(input.rootTaskId, input.candidateId) as unknown as CycleRow | undefined
     if (existing) {
       const round = this.db.prepare('SELECT task_id FROM analysis_rounds WHERE cycle_id=? ORDER BY round_number LIMIT 1').get(existing.id) as { task_id: string } | undefined
@@ -951,7 +961,7 @@ export class AnalysisDatabase {
         .run(input.cycleId, input.rootTaskId, input.candidateId, now, now)
       this.db.prepare('UPDATE phase_items SET selected_at=COALESCE(selected_at,?) WHERE id=?').run(now, input.candidateId)
       const task = this.createPhaseChild({ ...input.task, cycleId: input.cycleId, roundNumber: 1, taskKind: 'detail_round', phase: 2 })
-      this.insertRound(input.cycleId, 1, task.id, input.purpose, input.purpose, [], now)
+      this.insertRound(input.cycleId, 1, task.id, input.purpose, input.direction ?? input.purpose, [], now)
       this.db.prepare(`INSERT INTO investigation_decisions (cycle_id,action,task_id,created_at) VALUES (?,'continue',?,?)`).run(input.cycleId, task.id, now)
       this.db.exec('COMMIT')
       return { cycle: this.getCycle(input.cycleId)!, task: this.getTask(task.id)!, created: true }

@@ -149,14 +149,17 @@ export function parseCreateResult(value: unknown): ValidationResult<CreateResult
   return { value: { mcpTool: mcpTool.value!, spl: spl.value!, evidence: evidence.value!, summary: summary.value, result: body.result, earliestTime: earliest.value, latestTime: latest.value, createdAt: createdAt.value } }
 }
 
-export function parsePhaseSelection(value: unknown): ValidationResult<{ itemIds: string[] }> {
+export function parsePhaseSelection(value: unknown): ValidationResult<{ itemIds: string[]; direction?: string }> {
   const body = objectValue(value)
-  if (!body || Object.keys(body).some((key) => key !== 'itemIds') || !Array.isArray(body.itemIds)) return { error: 'itemIds配列だけを指定してください。' }
+  if (!body || Object.keys(body).some((key) => key !== 'itemIds' && key !== 'direction') || !Array.isArray(body.itemIds)) return { error: 'itemIds配列と、必要に応じて分析の方向性を指定してください。' }
+  const direction = text(body.direction, '分析の方向性', 4000, false)
+  if (direction.error) return { error: direction.error }
+  if (direction.value?.includes('\0')) return { error: '分析の方向性の形式が不正です。' }
   if (body.itemIds.length < 1 || body.itemIds.length > 10) return { error: '選択できる項目は1件以上10件以下です。' }
   const ids: string[] = []
   for (const value of body.itemIds) {
     if (typeof value !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value)) return { error: 'itemIdsに不正なIDが含まれています。' }
     if (!ids.includes(value)) ids.push(value)
   }
-  return { value: { itemIds: ids } }
+  return { value: { itemIds: ids, direction: direction.value } }
 }

@@ -8,6 +8,7 @@ function analysisApiBase() {
 }
 
 interface ApiTask {
+  summaryReferences?: AnalysisTask['summaryReferences']
   id: string; title: string; description?: string; index: string; period: string; source: 'codex_cli' | 'vscode' | 'manual' | 'dashboard'; status: AnalysisTask['status']; error?: string; createdAt: string; updatedAt: string; startedAt?: string; completedAt?: string; sessionId?: string; threadId?: string; turnId?: string; finalAnswer?: string; phase: AnalysisPhase; taskKind: AnalysisTask['taskKind']; parentTaskId?: string; rootTaskId?: string; cycleId?: string; roundNumber?: number; snapshotId?: string; inheritedSelection?: unknown; phaseSummary?: string; phaseFacts: string[]; phaseInferences: string[]; phaseUnverified: string[]; dispatchMode?: 'auto' | 'manual'; dispatchAttempts: number; dispatchNextAttemptAt?: string; dispatchError?: string; retryOfTaskId?: string; retryRootTaskId?: string; retryTargetTaskId?: string; retryAttempt: number; retryCount: number; eventCount: number; resultCount: number; phaseItemCount: number; lastMcpTool?: string; lastSpl?: string
 }
 
@@ -64,7 +65,7 @@ function mapTask(task: ApiTask, events: ApiEvent[], results: ApiResult[], phaseI
     results: mappedResults, isLive: true, finalResponse: task.finalAnswer ?? latest?.summary, error: task.error, lastMcpTool: latest?.mcpTool ?? task.lastMcpTool,
     codexSessionId: task.sessionId, codexThreadId: task.threadId, codexTurnId: task.turnId,
     splunkSearch: latest ? { tool: latest.mcpTool, spl: latest.spl, earliestTime: latest.earliestTime, latestTime: latest.latestTime, result: latest.result } : undefined,
-    phase: task.phase ?? 1, taskKind: task.taskKind, parentTaskId: task.parentTaskId, rootTaskId: task.rootTaskId, cycleId: task.cycleId, roundNumber: task.roundNumber, snapshotId: task.snapshotId, inheritedSelection: task.inheritedSelection,
+    phase: task.phase ?? 1, taskKind: task.taskKind, parentTaskId: task.parentTaskId, rootTaskId: task.rootTaskId, cycleId: task.cycleId, roundNumber: task.roundNumber, snapshotId: task.snapshotId, summaryReferences: task.summaryReferences, inheritedSelection: task.inheritedSelection,
     phaseSummary: task.phaseSummary, phaseFacts: task.phaseFacts ?? [], phaseInferences: task.phaseInferences ?? [], phaseUnverified: task.phaseUnverified ?? [],
     phaseItems, phaseItemTotal: task.phaseItemCount ?? 0,
     dispatchMode: task.dispatchMode, dispatchAttempts: task.dispatchAttempts, dispatchNextAttemptAt: task.dispatchNextAttemptAt, dispatchError: task.dispatchError,
@@ -152,8 +153,8 @@ export async function listPhaseItems(taskId: string, limit: number, offset: numb
   return json<{ items: PhaseItem[]; total: number }>(`${base}/analysis-tasks/${encodeURIComponent(taskId)}/phase-items?limit=${limit}&offset=${offset}`)
 }
 
-export async function advanceAnalysisPhase(taskId: string, itemIds: string[]): Promise<{ cycles: InvestigationCycle[]; tasks: ApiTask[] }> {
-  return json<{ cycles: InvestigationCycle[]; tasks: ApiTask[] }>(`${analysisApiBase()}/analysis-tasks/${encodeURIComponent(taskId)}/advance`, { method: 'POST', body: JSON.stringify({ itemIds }) })
+export async function advanceAnalysisPhase(taskId: string, itemIds: string[], direction?: string): Promise<{ cycles: InvestigationCycle[]; tasks: ApiTask[] }> {
+  return json<{ cycles: InvestigationCycle[]; tasks: ApiTask[] }>(`${analysisApiBase()}/analysis-tasks/${encodeURIComponent(taskId)}/advance`, { method: 'POST', body: JSON.stringify({ itemIds, direction: direction || undefined }) })
 }
 
 export async function listInvestigationCycles(rootTaskId?: string): Promise<InvestigationCycle[]> {

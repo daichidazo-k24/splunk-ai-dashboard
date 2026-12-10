@@ -7,6 +7,7 @@ export function ProjectSettings() {
   const [editing, setEditing] = useState(false)
   const [tokenReady, setTokenReady] = useState(false)
   const [busy, setBusy] = useState(false)
+  const [checkingConnection, setCheckingConnection] = useState(false)
   const [message, setMessage] = useState('')
 
   useEffect(() => {
@@ -24,13 +25,14 @@ export function ProjectSettings() {
     const form = event.currentTarget
     const fields = new FormData(form)
     setBusy(true)
+    setCheckingConnection(mode === 'token')
     setMessage('')
     try {
       if (mode === 'token') {
         await setProjectToken(String(fields.get('token') ?? '').trim())
         form.reset()
         setTokenReady(true)
-        setMessage('MCPトークンを設定しました。')
+        setMessage('Splunk MCPに接続し、検索ツールを確認しました。')
       } else {
         setDefinition(await updateProjectDefinition({
           objective: String(fields.get('objective') ?? ''),
@@ -41,7 +43,7 @@ export function ProjectSettings() {
       }
     } catch (error) {
       setMessage(error instanceof Error ? error.message : 'プロジェクト設定を保存できませんでした。')
-    } finally { setBusy(false) }
+    } finally { setCheckingConnection(false); setBusy(false) }
   }
 
   return <section aria-label="プロジェクト設定" className="panel space-y-3 p-4">
@@ -50,7 +52,7 @@ export function ProjectSettings() {
         <span className="field-label">Splunk MCP トークン</span>
         <input name="token" type="password" autoComplete="off" required maxLength={4096} className="input-field" />
       </label>
-      <button type="submit" className="secondary-button" disabled={busy}>{tokenReady ? 'トークンを更新' : 'トークンを設定'}</button>
+      <button type="submit" className="secondary-button" disabled={busy}>{checkingConnection ? '接続を確認中…' : tokenReady ? 'トークンを更新' : 'トークンを設定'}</button>
     </form>
     {!tokenReady && <p className="text-sm text-[var(--text-secondary)]">新しい分析を実行するにはトークンを設定してください。</p>}
     {editing && definition

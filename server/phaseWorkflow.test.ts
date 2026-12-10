@@ -47,13 +47,20 @@ test('project definitions and credentials are isolated and History forks from th
   const filename = path.join(directory, 'project.sqlite')
   const database = new AnalysisDatabase(filename, { project: true })
   const other = new AnalysisDatabase(path.join(directory, 'other.sqlite'), { project: true })
-  const session = new WebSplunkSession(() => [process.execPath])
+  const session = new WebSplunkSession(() => [process.execPath], async () => 'stdio')
   const projectApiUrl = 'http://127.0.0.1:3001/api/projects/test/data'
   const enqueued: string[] = []
+  let rejectConnection = false
   const runner = {
     getStatus: () => ({ enabled: true, state: 'idle' as const }),
     setEnabled: () => ({ enabled: true, state: 'idle' as const }),
     enqueueWebInitial: (id: string) => { enqueued.push(id) },
+    async checkSplunkConnection(workerKey: string) {
+      assert.notEqual(workerKey, session.workerKey)
+      assert.ok(session.ownsWorker(workerKey))
+      assert.ok(session.tokenForWorker(workerKey))
+      if (rejectConnection) throw new Error('Splunk MCPの認証に失敗しました。')
+    },
     wake: () => {},
     cancelTask: async () => { throw new Error('not used in this test') },
   }
@@ -87,10 +94,23 @@ test('project definitions and credentials are isolated and History forks from th
     assert.equal((await send(advancePath, { itemIds: [candidate.id] })).status, 409)
     const credentialResponse = await send('/project-token', { token: testCredential })
     assert.deepEqual(await credentialResponse.json(), { tokenReady: true })
-    const initialDetail = await (await send(advancePath, { itemIds: [candidate.id] })).json() as { tasks: AnalysisTaskRecord[]; cycles: InvestigationCycleRecord[] }
+    rejectConnection = true
+    const rejectedCredential = crypto.randomUUID()
+    assert.equal((await send('/project-token', { token: rejectedCredential })).status, 400)
+    assert.equal(session.token === testCredential, true)
+    assert.equal((await send(advancePath, { itemIds: [candidate.id], direction: 'あ'.repeat(4001) })).status, 400)
+    const requirements = '通信の時系列を比較する\n認証失敗の直後を重点的に確認する'
+    const registered = await send(advancePath, { itemIds: [candidate.id], direction: `  ${requirements} ${testCredential}  ` })
+    assert.equal(registered.status, 201)
+    const initialDetail = await registered.json() as { tasks: AnalysisTaskRecord[]; cycles: InvestigationCycleRecord[] }
     const round1 = initialDetail.tasks[0]!
     const originalCycle = initialDetail.cycles[0]!
+    const savedRequirements = `${requirements} [REDACTED]`
+    assert.equal(round1.description, savedRequirements)
+    assert.ok(round1.codexPrompt?.includes(JSON.stringify(savedRequirements)))
+    assert.equal(database.listRounds(originalCycle.id)[0]?.direction, savedRequirements)
     complete(round1.id, 2, '元のRound 1')
+    assert.equal(database.listRounds(originalCycle.id)[0]?.direction, savedRequirements)
     const round2Response = await send(`/investigation-cycles/${originalCycle.id}/rounds`, { direction: '元の調査を続行' })
     const { task: round2 } = await round2Response.json() as { task: AnalysisTaskRecord }
     complete(round2.id, 2, '元のRound 2')
@@ -111,9 +131,15 @@ test('project definitions and credentials are isolated and History forks from th
     assert.deepEqual(context.rounds.map(({ task }) => task.id), [round1.id, branch.task.id])
     assert.deepEqual(database.listRounds(originalCycle.id).map((round) => round.taskId), [round1.id, round2.id])
 
-    const replay = await (await send(branchPath, { action: 'replay' })).json() as { task: AnalysisTaskRecord; cycle: InvestigationCycleRecord }
+    const failedReplay = await (await send(branchPath, { action: 'replay' })).json() as { task: AnalysisTaskRecord }
+    database.updateTask(failedReplay.task.id, { status: 'failed', error: 'Codex App Server connection closed.' })
+    const replayResponse = await send(`/analysis-tasks/${failedReplay.task.id}/branch`, { action: 'replay' })
+    assert.equal(replayResponse.status, 201)
+    const replay = await replayResponse.json() as { task: AnalysisTaskRecord; cycle: InvestigationCycleRecord }
     assert.equal(replay.task.roundNumber, 1)
+    assert.equal(replay.task.description, savedRequirements)
     assert.deepEqual(database.listRoundHistory(replay.cycle.id).map((round) => round.taskId), [replay.task.id])
+    assert.equal(database.getTask(failedReplay.task.id)?.status, 'failed')
     assert.equal(database.listPhaseItems(id, { limit: 10, offset: 0 }).items.length, 1)
     assert.equal(database.getTask(round1.id)?.status, 'completed')
     assert.equal(other.getProjectInitialTask(), undefined)
@@ -127,7 +153,7 @@ test('project definitions and credentials are isolated and History forks from th
     assert.equal(database.validateSummarySnapshotForTask(summary.task.id).valid, true)
     const summaryRefs = parsePhaseResult(summary.task.codexPrompt?.split('\n').at(-1) ?? '', 3).value?.summaryReferences
     assert.deepEqual(summaryRefs?.candidateIds, [candidate.id])
-    assert.equal(summaryRefs?.roundTaskIds.length, 4)
+    assert.deepEqual([...(summaryRefs?.roundTaskIds ?? [])].sort(), [round1.id, round2.id, branch.task.id, failedReplay.task.id, replay.task.id].sort())
     assert.equal(database.validateSummaryReferencesForTask(summary.task.id, summaryRefs).valid, true)
     const reopened = new AnalysisDatabase(filename, { project: true })
     try {

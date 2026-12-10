@@ -6,22 +6,24 @@ Splunk AI Dashboardは、Codexと読み取り専用のSplunk MCPを使ってロ�
 
 | フェーズ | 内容 |
 | --- | --- |
-| Phase 1 | ホームで対象インデックスと分析目的を指定し、過去24時間から不審な通信の候補を抽出します。Codex CLIから始める場合は、対象期間も指定できます。 |
-| Phase 2 | 選択した候補をラウンド単位で詳しく調査します。追加調査、保留、再開、終了を選べます。失敗したラウンドは実行履歴を残したまま再試行できます。 |
-| Phase 3 | 調査終了後のユーザー操作で開始し、開始時点の固定スナップショットから総評を作成します。 |
+| Phase 1 | TOPで指定した対象インデックスと分析目的に沿って、過去24時間のログから根拠のある不審通信候補を抽出します。Codex CLIから始める場合は対象期間も指定できます。 |
+| Phase 2 | 候補を選び、論点をラウンドごとに掘り下げます。Round 1から重点項目を指定でき、追加調査、保留、再開、過去ラウンドの再実行や分岐ができます。 |
+| Phase 3 | ユーザーが分析終了を確定すると、対象の調査サイクルとその根拠を固定し、保存済みの結果から総評を作成します。 |
 
-バックエンドのワーカーは、ホームから登録したPhase 1、自動実行を有効にしたPhase 2、ユーザーが開始したPhase 3を1件ずつCodex App Serverに渡します。詳しい操作と状態遷移は[3フェーズ分析](docs/three-phase-analysis.md)を参照してください。
+バックエンドのワーカーは、Webから登録したPhase 1、自動実行が有効なPhase 2、ユーザーが開始したPhase 3を、キューごとに1件ずつCodex App Serverに渡します。状態遷移と結果の保存形式は[3フェーズ分析](docs/three-phase-analysis.md)を参照してください。
 
 ## 画面と操作
 
 | 画面 | 主な操作 |
 | --- | --- |
-| TOP | プロジェクト名、Splunk MCPトークン、対象インデックス、分析目的、任意の禁則事項を入力します。一覧外のインデックスは「その他」から名前を指定できます。「Go!!」で `data/<プロジェクト名>` にプロジェクトを作成し、初期分析を1件登録します。「OpenProject」のフォルダー選択から既存プロジェクトを開けます。 |
-| Task | 候補と詳細分析の各分岐の最新状態を確認します。「定義を変更」で禁則事項・分析目的を変更し、必要に応じてMCPトークンを設定できます。「History」から同じプロジェクトの履歴を開けます。 |
-| 分析要件 | 初回は選択した候補の要件を確認して「Go!!」で詳細分析を開始します。追加ラウンドでは、確認したい内容を入力できます。 |
-| ラウンド結果 | 最新順の一覧からラウンドを切り替え、結果のまとめ、確認事項、訂正、未確認事項を確認します。「使用したSPL」から根拠を確認できます。 |
-| 最終結果 | ラウンド結果で「分析終了」を確定すると、総評の作成が始まります。完了後、右下の「結果のダウンロード」からMarkdownを保存できます。 |
-| History | 保存済みタスクを開き、同じ方向でラウンドを再実行したり、その時点から別の方向へ分岐したりできます。どちらも新しいタスクを作成し、元の結果を保持します。 |
+| TOP | プロジェクト名、Splunk MCPトークン、対象インデックス、分析目的、任意の禁則事項を入力します。一覧外のインデックスは「その他」から指定できます。「Go!!」で `data/<プロジェクト名>` にプロジェクトを作成し、初期分析を登録します。「OpenProject」は `data` を開くWindowsのフォルダー選択ダイアログから、既存プロジェクトを開きます。 |
+| Task | 不審通信候補と各調査サイクルの最新状態を確認します。候補の「詳細分析」から分析要件へ進みます。「定義を変更」で禁則事項・分析目的を更新でき、同じ画面でMCPトークンも設定できます。 |
+| 分析要件 | Round 1では検出理由、送信元・宛先、検出時間帯と根拠を確認し、「重点的に分析してほしいこと」を任意で入力して「Go!!」を押します。入力した方向性は結果画面にも表示されます。追加ラウンドの要件は、自由入力、前回の追加調査候補の選択、または両方で指定できます。 |
+| ラウンド結果 | 一覧からラウンドを切り替え、結果のまとめ、確認事項、訂正、未確認事項を確認します。「使用した SPL」では、実行した検索、検索期間、保存結果、根拠を確認できます。「追加分析の要件へ」から追加調査、保留、再開ができます。 |
+| 最終結果 | 実行待ちや実行中のRoundがないとき、最新のラウンド結果で「分析終了」を確定すると、その初期分析に属する調査サイクルをまとめて総評します。完了後は「結果のダウンロード」からMarkdownを保存できます。失敗時は同じ固定スナップショットで再実行できます。 |
+| History | Phase 1ごとの樹形図で、各Round、分岐、再実行元、最終総評へのつながりを確認できます。項目を選ぶと、保存済みの結果や根拠を開けます。 |
+
+Historyの「このラウンドを再実行」は、完了・失敗・キャンセル済みのRoundを、当時の方向性で同じRound番号からやり直します。「ここから別の分析を開始」は、完了したRoundまでの履歴を引き継ぎ、新しい方向性で次のRoundを作ります。どちらも新しい調査サイクルを作成し、元の履歴を保持します。樹形図では、最新の完了済み最終総評につながる経路を強調し、再実行元との関係を破線で示します。
 
 各プロジェクトの定義・履歴・結果は、そのフォルダーの `splunk-ai-dashboard.sqlite` に保存します。定義の変更は次に登録する分析から適用されます。「Codex 残り」には、Codex App Serverから取得できた利用枠の残りを表示します。
 
@@ -59,7 +61,7 @@ splunk-ai-dashboard/
 
 ### 前提条件
 
-- Windows PowerShell。付属のCodex起動スクリプトは`powershell`コマンドを使用します。
+- WindowsとWindows PowerShell。付属のCodex起動スクリプトと「OpenProject」のフォルダー選択で `powershell` を使用します。
 - Node.js 24系とnpm。Node.js 22系を使う場合は、ViteとESLintの要件を満たす22.13以上を使用してください。
 - 実ログを分析する場合は、認証済みのCodex CLI。PowerShellから`codex`を実行できる必要があります。App ServerとTUIの接続はCodex CLI 0.166.0での確認記録があります。
 - 実ログを分析する場合は、Codexに`splunk`という名前で設定済みの読み取り専用Splunk MCP Server。App Serverは既存のCodex設定を読み込みます。Webからの分析には、入力したトークンで接続できるBearer認証のHTTP MCP設定が必要です。設定条件は[Splunk読み取り専用セキュリティ基準](docs/splunk-readonly-security.md)を参照してください。
@@ -85,9 +87,9 @@ splunk-ai-dashboard/
    Invoke-RestMethod http://127.0.0.1:3001/api/health
    ```
 
-4. TOPでプロジェクト名、Splunk MCPトークン、対象インデックス、分析目的を入力し、「Go!!」を押します。`data` 直下にプロジェクトを作成し、Taskを開きます。既存データを引き継いだ `FirstLog` がある環境では、「OpenProject」から `data/FirstLog` を選びます。CLIから手動で始める場合は、別のPowerShellで`npm run codex:connect`を実行できます。
+4. TOPでプロジェクト名、Splunk MCPトークン、対象インデックス、分析目的を入力し、「Go!!」を押すとTaskが開きます。既存プロジェクトを使う場合は、「OpenProject」で `splunk-ai-dashboard.sqlite` が入ったフォルダーを選びます。引き継ぎ済みの `FirstLog` がある環境では `data/FirstLog` を選びます。PowerShellから手動で分析を始める場合は、別のターミナルで `npm run codex:connect` を実行します。
 
-CLIと共通の管理APIが使うSQLiteの既定の保存先は`data/splunk-ai-dashboard.sqlite`です。Webのプロジェクトは各フォルダーのSQLiteを使います。Web、API、App Server、中継はループバックアドレスで待ち受けます。
+Webの各プロジェクトは個別のSQLiteファイルを使います。PowerShellから `npm run codex:connect` で開始した手動分析と互換用の管理APIは、既定で共通DBの `data/splunk-ai-dashboard.sqlite` を使います。Web、API、App Server、中継はループバックアドレスで待ち受けます。
 
 画面とAPIだけを開発する場合は、`$env:CODEX_COLLECTOR_ENABLED = 'false'`を設定してから`npm run dev:dashboard`を実行します。App Serverを別プロセスで管理する場合は、同じ既定ポートを使い、`npm run codex:app-server`と`npm run dev:dashboard`を別々のPowerShellで起動します。接続や保存の詳細は[Codex App Server自動収集](docs/codex-app-server-collector.md)を参照してください。
 
@@ -102,14 +104,14 @@ CLIと共通の管理APIが使うSQLiteの既定の保存先は`data/splunk-ai-d
 | `API_PORT` | `3001` | Express APIのポート。 |
 | `VITE_API_TARGET` | `http://127.0.0.1:3001` | Viteが`/api`を転送する先。 |
 | `DASHBOARD_API_URL` | `http://127.0.0.1:3001` | 管理CLIが接続するAPIのURL。 |
-| `DASHBOARD_DB_PATH` | `data/splunk-ai-dashboard.sqlite` | SQLiteファイルの保存先。 |
-| `DASHBOARD_DB_MAX_BYTES` | `104857600`（100 MiB） | SQLiteのDB、WAL、SHMの合計上限。 |
+| `DASHBOARD_DB_PATH` | `data/splunk-ai-dashboard.sqlite` | 手動分析と互換APIで使う共通DBの保存先。 |
+| `DASHBOARD_DB_MAX_BYTES` | `104857600`（100 MiB） | DBごとのSQLiteファイル、WAL、SHMの合計上限。 |
 | `CODEX_APP_SERVER_URL` | `ws://127.0.0.1:4501` | イベント中継が接続するCodex App ServerのURL。 |
 | `CODEX_COLLECTOR_PORT` | `4500` | イベント中継が待ち受けるポート。 |
 | `CODEX_COLLECTOR_ENABLED` | 有効 | `false`でイベント中継と分析ワーカーを無効にします。Webからの初期分析も無効になります。 |
-| `PHASE2_AUTO_RUN_ENABLED` | 有効 | `false`でPhase 2自動実行の初期値をオフにします。以降の設定はSQLiteに保存されます。 |
+| `PHASE2_AUTO_RUN_ENABLED` | 有効 | `false`で共通DBのPhase 2自動実行の初期値をオフにします。Webプロジェクトの初期値は有効です。変更後の設定は各DBに保存されます。 |
 
-`API_PORT`を変更するときは、利用するViteプロキシと管理CLIの接続先も合わせます。付属のCodex起動・接続スクリプトにはポート`4501`と`4500`が固定されているため、Codex側のポートを変える場合はスクリプトの接続先も合わせてください。
+`API_PORT`を変更するときは、Viteプロキシと管理CLIの接続先も合わせます。付属スクリプトはApp Serverにポート`4501`、中継に`4500`、手動キューの確認にAPIの`3001`を使用します。これらのポートを変更する場合は、対応するスクリプトも合わせてください。
 
 ## コマンド一覧
 
@@ -146,6 +148,16 @@ npm run dashboard -- task list
 
 ## API
 
+WebプロジェクトのデータAPIは `/api/projects/:projectId/data` 配下にあります。たとえば共通DBのタスク一覧は `GET /api/analysis-tasks`、Webプロジェクトのタスク一覧は `GET /api/projects/:projectId/data/analysis-tasks` です。
+
+### プロジェクトの作成と設定
+
+- `POST /api/projects/create` — プロジェクトを作成してPhase 1を登録
+- `POST /api/projects/open` — Windowsのフォルダー選択ダイアログを開く
+- `GET /api/projects/:projectId` — 開いているプロジェクトの情報を取得
+- `GET /api/projects/:projectId/data/project-definition`、`PATCH /api/projects/:projectId/data/project-definition` — 分析目的・禁則事項の取得と更新
+- `POST /api/projects/:projectId/data/project-token` — メモリ上のSplunk MCPトークンを設定または更新
+
 ### 読み取り
 
 - `GET /api/health`
@@ -156,16 +168,26 @@ npm run dashboard -- task list
 - `GET /api/analysis-tasks/:id/events`
 - `GET /api/analysis-tasks/:id/results`
 - `GET /api/analysis-tasks/:id/searches` — 保存済み結果とMCP監査イベントから実行検索履歴を取得
+- `GET /api/analysis-tasks/:id/searches/:resultId` — 指定した検索の保存結果と関連のある発見事項を取得
+- `GET /api/analysis-tasks/:id/phase-items` — フェーズごとの候補・発見事項を取得
 - `GET /api/analysis-tasks/:id/report.md` — Phase 1・2は保存済みの分析結果・SPL・検索結果を出力し、Phase 3は固定スナップショットに基づく総評を出力
 - `GET /api/analysis-tasks/stream` (SSE)
+- `GET /api/investigation-cycles`、`GET /api/investigation-cycles/:id` — 調査サイクルの一覧と詳細を取得
+- `GET /api/investigation-cycles/:id/context` — Phase 2用の調査履歴と検索根拠を取得
+- `GET /api/summary-snapshots/:id` — Phase 3用の固定スナップショットを取得
 - `GET /api/settings/phase2-auto-run`
 
 ### ローカルのワークフロー操作
 
-- `POST /api/initial-analysis` — ホームから指定した分析内容でPhase 1を登録
+- `POST /api/initial-analysis` — Phase 1を登録する旧Webフォーム向けAPI
+- `POST /api/analysis-tasks/:id/advance` — Phase 1の候補ID（1〜10件）と任意の `direction` でRound 1を登録
+- `POST /api/investigation-cycles/:id/rounds` — 方向性や追加調査候補を指定して次のRoundを登録
+- `POST /api/investigation-cycles/:id/decision` — 調査を保留または確認付きで終了
+- `POST /api/projects/:projectId/data/analysis-tasks/:id/branch` — Webプロジェクトの履歴から再実行（`replay`）または分岐（`continue`）
+- `POST /api/analysis-tasks/:id/complete-phase2` — `confirm: true` を受けて調査を終了し、Phase 3を登録
 - `PATCH /api/settings/phase2-auto-run` — `{ "enabled": boolean }`
 - `POST /api/analysis-tasks/:id/cancel` — Phase 2 queued/runningのキャンセル
-- `POST /api/analysis-tasks/:id/retry` — failed Phase 2を同一ラウンドの新タスクとして再実行
+- `POST /api/analysis-tasks/:id/retry` — 失敗したPhase 2を同じ調査サイクル・Round番号の新しい試行として登録
 - `POST /api/analysis-tasks/:id/retry-summary` — failed Phase 3総評を同一スナップショットの新タスクとして再実行
 
 ### Bearer認証が必要な書き込み
@@ -175,7 +197,7 @@ npm run dashboard -- task list
 - `POST /api/analysis-tasks/:id/events`
 - `POST /api/analysis-tasks/:id/results`
 
-入力と保存サイズには上限があります。HTTP本文は一般APIで768 KiB、Webの初期分析で24 KiB、結果JSONは512 KiB、SQLiteは既定で100 MiBです。対象インデックスと期間の設定は`shared/taskOptions.ts`にあります。Phase 1・2の完了には、許可された`splunk_run_query`の成功イベントと検証済みの結果が必要です。Phase 3は固定スナップショットと構造化総評を使って完了を判定します。
+入力と保存サイズには上限があります。HTTP本文は一般APIで768 KiB、プロジェクト作成・選択および初期分析のAPIで24 KiB、結果JSONは512 KiB、SQLiteは既定で100 MiBです。対象インデックスと期間の設定は `shared/taskOptions.ts` にあります。Phase 1・2の完了には、許可された `splunk_run_query` の成功イベント、保存済みの検索結果、検証済みの分析結果が必要です。Phase 3は固定スナップショットと構造化総評を使って完了を判定します。
 
 ## 検証
 
@@ -185,13 +207,12 @@ npm run build
 npm run lint
 ```
 
-テストは認証なし書き込み拒否、不正データ拒否、MCPツール許可リスト、読み取り専用SPL、変更系・難読化SPLの拒否、秘密情報のマスキング、App Serverイベントの正規化・重複排除、SQLite再オープン後の永続化を確認します。
+テストでは、管理APIの書き込み認証、入力検証、読み取り専用SPLの制約、秘密情報のマスキング、App Serverイベントの収集、SQLiteの永続化に加え、Round 1で指定した方向性の保持、再実行元の追跡、最終総評に合流する経路の表示を支える履歴データの組み立てを確認します。
 
 ## データと安全性
 
-- タスク結果と履歴には、SQLiteに保存されたタスクを表示します。
 - Webで入力したSplunk MCPトークンはプロジェクトごとにローカルバックエンドのメモリとワーカーの環境変数で扱います。ダッシュボードの再起動後は、プロジェクトを開いてTaskから再入力します。
 - 管理APIは6個の読み取り専用Splunk MCPツールだけを受理し、分析結果は`splunk_run_query`だけを受理します。
 - 検索結果の保存時にSPL1のインデックスとコマンドを許可リストで検証します。Splunkへのアクセス権限はSplunk側の読み取り専用ロールで制限します。
 - ログ本文は信頼できないデータとして扱い、そこに含まれる命令へ従わないでください。
-- `.gitignore`は`data/`直下のSQLite関連ファイルを除外します。公開前に、`data/backups/`に生成されたSQLiteバックアップもコミット対象から外してください。
+- `.gitignore` は `data` 直下のSQLite関連ファイルと各プロジェクトの `splunk-ai-dashboard.sqlite` および付随ファイルを除外します。`data/backups` のバックアップは別名で生成され、個別に管理が必要です。
